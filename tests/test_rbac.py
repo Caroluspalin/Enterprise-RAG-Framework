@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import db
+from tests.helpers import auth
 
 
 # ---------------------------------------------------------------------------
@@ -75,11 +76,8 @@ def rbac_client(monkeypatch):
 
         import api as api_module
         monkeypatch.setattr(api_module, "INTERNAL_ADMIN_SECRET", TEST_ADMIN_SECRET)
-        monkeypatch.setattr(api_module, "WIDGET_API_KEY_LEGACY", "")
-        monkeypatch.setattr(api_module, "CHAT_RATE_LIMIT", "9999/minute")
 
         from fastapi.testclient import TestClient
-        api_module.limiter.reset()
         from limiter import rate_limiter
         rate_limiter.reset()
         yield TestClient(api_module.app)
@@ -92,22 +90,22 @@ def rbac_client(monkeypatch):
 class TestChatRBAC:
     def test_owner_can_chat(self, rbac_client):
         user = _make_user("owner")
-        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi", "user_id": user["id"]})
+        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi"}, headers=auth(user))
         assert resp.status_code == 200
 
     def test_admin_can_chat(self, rbac_client):
         user = _make_user("admin")
-        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi", "user_id": user["id"]})
+        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi"}, headers=auth(user))
         assert resp.status_code == 200
 
     def test_member_can_chat(self, rbac_client):
         user = _make_user("member")
-        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi", "user_id": user["id"]})
+        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi"}, headers=auth(user))
         assert resp.status_code == 200
 
     def test_viewer_cannot_chat(self, rbac_client):
         user = _make_user("viewer")
-        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi", "user_id": user["id"]})
+        resp = rbac_client.post("/api/v1/chat", json={"question": "Hi"}, headers=auth(user))
         assert resp.status_code == 403
 
     def test_anonymous_cannot_chat(self, rbac_client):
@@ -122,22 +120,22 @@ class TestChatRBAC:
 class TestDocumentListRBAC:
     def test_owner_can_list(self, rbac_client):
         user = _make_user("owner")
-        resp = rbac_client.get("/api/v1/documents", params={"user_id": user["id"]})
+        resp = rbac_client.get("/api/v1/documents", headers=auth(user))
         assert resp.status_code == 200
 
     def test_admin_can_list(self, rbac_client):
         user = _make_user("admin")
-        resp = rbac_client.get("/api/v1/documents", params={"user_id": user["id"]})
+        resp = rbac_client.get("/api/v1/documents", headers=auth(user))
         assert resp.status_code == 200
 
     def test_member_can_list(self, rbac_client):
         user = _make_user("member")
-        resp = rbac_client.get("/api/v1/documents", params={"user_id": user["id"]})
+        resp = rbac_client.get("/api/v1/documents", headers=auth(user))
         assert resp.status_code == 200
 
     def test_viewer_can_list(self, rbac_client):
         user = _make_user("viewer")
-        resp = rbac_client.get("/api/v1/documents", params={"user_id": user["id"]})
+        resp = rbac_client.get("/api/v1/documents", headers=auth(user))
         assert resp.status_code == 200
 
     def test_anonymous_cannot_list(self, rbac_client):
@@ -152,25 +150,25 @@ class TestDocumentListRBAC:
 class TestDocumentDeleteRBAC:
     def test_member_cannot_delete_document(self, rbac_client):
         user = _make_user("member")
-        resp = rbac_client.delete("/api/v1/documents/test.pdf", params={"user_id": user["id"]})
+        resp = rbac_client.delete("/api/v1/documents/test.pdf", headers=auth(user))
         assert resp.status_code == 403
 
     def test_viewer_cannot_delete_document(self, rbac_client):
         user = _make_user("viewer")
-        resp = rbac_client.delete("/api/v1/documents/test.pdf", params={"user_id": user["id"]})
+        resp = rbac_client.delete("/api/v1/documents/test.pdf", headers=auth(user))
         assert resp.status_code == 403
 
     def test_admin_can_delete_document(self, rbac_client):
         """Admin is allowed by RBAC (the 404 comes from missing file, not access)."""
         user = _make_user("admin")
-        resp = rbac_client.delete("/api/v1/documents/nonexistent.pdf", params={"user_id": user["id"]})
+        resp = rbac_client.delete("/api/v1/documents/nonexistent.pdf", headers=auth(user))
         # 404 means RBAC passed but the file doesn't exist — which is correct.
         assert resp.status_code in (200, 404)
         assert resp.status_code != 403
 
     def test_owner_can_delete_document(self, rbac_client):
         user = _make_user("owner")
-        resp = rbac_client.delete("/api/v1/documents/nonexistent.pdf", params={"user_id": user["id"]})
+        resp = rbac_client.delete("/api/v1/documents/nonexistent.pdf", headers=auth(user))
         assert resp.status_code in (200, 404)
         assert resp.status_code != 403
 

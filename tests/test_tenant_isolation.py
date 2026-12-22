@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import db
+from tests.helpers import auth
 import vectorstore as vs_module
 from vectorstore import ChromaVectorStore
 
@@ -94,15 +95,12 @@ def tenant_client(monkeypatch, tmp_path, two_tenants):
 
     import api as api_module
     monkeypatch.setattr(api_module, "INTERNAL_ADMIN_SECRET", TEST_ADMIN_SECRET)
-    monkeypatch.setattr(api_module, "WIDGET_API_KEY_LEGACY", "")
-    monkeypatch.setattr(api_module, "CHAT_RATE_LIMIT", "9999/minute")
     # Patch _get_components to return real tenant-scoped retriever + mock LLM.
     # We need to let the real retriever be built per-tenant, so we patch only
     # the LLM/prompt part via the module-level cache.
     monkeypatch.setattr(api_module, "_llm", mock_llm)
     monkeypatch.setattr(api_module, "_prompt", mock_prompt)
 
-    api_module.limiter.reset()
     from limiter import rate_limiter
     rate_limiter.reset()
 
@@ -140,7 +138,7 @@ class TestDocumentListIsolation:
 
         resp = client.get(
             "/api/v1/documents",
-            params={"user_id": tenants["user_a"]["id"]},
+            headers=auth(tenants["user_a"]),
         )
         assert resp.status_code == 200
         names = [d["name"] for d in resp.json()["documents"]]
@@ -157,7 +155,7 @@ class TestDocumentListIsolation:
 
         resp = client.get(
             "/api/v1/documents",
-            params={"user_id": tenants["user_b"]["id"]},
+            headers=auth(tenants["user_b"]),
         )
         assert resp.status_code == 200
         names = [d["name"] for d in resp.json()["documents"]]
@@ -175,7 +173,7 @@ class TestDocumentListIsolation:
         _seed_docs(store, mock_embed, org_a_id, ["secret.pdf"])
         _seed_docs(store, mock_embed, "default", ["public.pdf"])
 
-        resp = client.get("/api/v1/documents", params={"user_id": orgless["id"]})
+        resp = client.get("/api/v1/documents", headers=auth(orgless))
         names = [d["name"] for d in resp.json()["documents"]]
         assert "public.pdf" in names
         assert "secret.pdf" not in names
@@ -199,7 +197,7 @@ class TestDocumentDeleteIsolation:
         # Tenant A tries to delete Tenant B's document.
         resp = client.delete(
             "/api/v1/documents/only_b.pdf",
-            params={"user_id": tenants["user_a"]["id"]},
+            headers=auth(tenants["user_a"]),
         )
         assert resp.status_code == 404
 
@@ -214,7 +212,7 @@ class TestDocumentDeleteIsolation:
 
         resp = client.delete(
             "/api/v1/documents/mine.pdf",
-            params={"user_id": tenants["user_a"]["id"]},
+            headers=auth(tenants["user_a"]),
         )
         assert resp.status_code == 200
         assert store.count(tenant_id=org_a_id) == 0
@@ -231,7 +229,7 @@ class TestDocumentDeleteIsolation:
 
         resp = client.delete(
             "/api/v1/documents/report.pdf",
-            params={"user_id": tenants["user_a"]["id"]},
+            headers=auth(tenants["user_a"]),
         )
         assert resp.status_code == 200
         # Tenant A's chunks gone, Tenant B's untouched.
@@ -300,8 +298,7 @@ class TestChatTenantIsolation:
         with patch("langchain_openai.OpenAIEmbeddings", return_value=mock_oai):
             resp = client.post("/api/v1/chat", json={
                 "question": "Tell me about the guide",
-                "user_id": tenants["user_a"]["id"],
-            })
+            }, headers=auth(tenants["user_a"]))
         assert resp.status_code == 200
 
         events = _parse_sse(resp.text)

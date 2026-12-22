@@ -18,6 +18,7 @@ asyncio.to_thread() to avoid blocking the event loop.
 """
 
 import hashlib
+import http.client
 import os
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
@@ -31,6 +32,7 @@ from db import (
     update_crawled_url,
 )
 from logger import get_logger
+from safe_fetch import fetch_public_url
 from vectorstore import get_vector_store
 
 log = get_logger("crawl")
@@ -60,26 +62,14 @@ def _normalise_url(url: str) -> str:
 
 
 def _fetch_html(url: str) -> str | None:
-    """Download HTML from a URL, trying trafilatura first then urllib fallback.
+    """Download HTML from a public website, or return None if that fails.
 
-    Some hosting environments (e.g. Render free tier) have restricted
-    networking that causes trafilatura's fetcher to fail silently.
-    The urllib fallback ensures we can always reach public sites.
+    trafilatura has its own downloader, but it would also fetch addresses
+    inside our network.  safe_fetch refuses those.
     """
-    # Try trafilatura's built-in fetcher first.
-    html = trafilatura.fetch_url(url)
-    if html:
-        return html
-
-    # Fallback: plain urllib with a browser-like User-Agent.
-    import urllib.request
     try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (compatible; RAGBot/1.0)",
-        })
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.read().decode("utf-8", errors="replace")
-    except Exception as exc:
+        return fetch_public_url(url)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         log.warning("Failed to fetch %s: %s", url, exc)
         return None
 
@@ -230,7 +220,7 @@ def index_crawled_pages(
     for page in pages:
         chunks = splitter.split_text(page["text"])
         for i, chunk_text in enumerate(chunks):
-            url_hash = hashlib.md5(page["url"].encode()).hexdigest()[:8]
+            url_hash = hashlib.md5(page["url"].encode(), usedforsecurity=False).hexdigest()[:8]
             chunk_id = f"{crawl_record_id}_{url_hash}_{page['content_hash'][:8]}_{i}"
             all_ids.append(chunk_id)
             all_documents.append(chunk_text)

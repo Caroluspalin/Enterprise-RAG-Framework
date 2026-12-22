@@ -6,7 +6,7 @@ Covers:
   - crawl.py: content hashing, link discovery, crawl_site, index_crawled_pages
   - api.py: POST /api/v1/crawl, GET /api/v1/crawled-urls, DELETE /api/v1/crawled-urls/{id}
 
-All network I/O (trafilatura.fetch_url) is mocked — no real HTTP requests
+All network I/O (crawl.fetch_public_url) is mocked — no real HTTP requests
 are made during tests.
 """
 
@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import db
+from tests.helpers import auth
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +126,7 @@ class TestCrawlHelpers:
         # Root path normalised to /
         assert _normalise_url("https://example.com") == "https://example.com/"
 
-    @patch("crawl.trafilatura.fetch_url")
+    @patch("crawl.fetch_public_url")
     @patch("crawl.trafilatura.extract")
     def test_fetch_and_extract_success(self, mock_extract, mock_fetch):
         from crawl import fetch_and_extract
@@ -134,13 +135,13 @@ class TestCrawlHelpers:
         result = fetch_and_extract("https://example.com")
         assert result == "Extracted text content"
 
-    @patch("crawl.trafilatura.fetch_url")
+    @patch("crawl.fetch_public_url")
     def test_fetch_and_extract_failure(self, mock_fetch):
         from crawl import fetch_and_extract
-        mock_fetch.return_value = None
+        mock_fetch.side_effect = OSError("Connection refused")
         assert fetch_and_extract("https://example.com") is None
 
-    @patch("crawl.trafilatura.fetch_url")
+    @patch("crawl.fetch_public_url")
     @patch("crawl.trafilatura.extract")
     def test_fetch_and_extract_empty_text(self, mock_extract, mock_fetch):
         from crawl import fetch_and_extract
@@ -148,7 +149,7 @@ class TestCrawlHelpers:
         mock_extract.return_value = ""
         assert fetch_and_extract("https://example.com") is None
 
-    @patch("crawl.trafilatura.fetch_url")
+    @patch("crawl.fetch_public_url")
     def test_discover_links(self, mock_fetch):
         from crawl import discover_links
         mock_fetch.return_value = """
@@ -296,13 +297,16 @@ def crawl_client(monkeypatch):
 
         import api as api_module
         monkeypatch.setattr(api_module, "INTERNAL_ADMIN_SECRET", TEST_ADMIN_SECRET)
-        monkeypatch.setattr(api_module, "WIDGET_API_KEY_LEGACY", "")
-        monkeypatch.setattr(api_module, "CHAT_RATE_LIMIT", "9999/minute")
+
+        # Give example.com a public address without asking a real DNS server.
+        monkeypatch.setattr(
+            "safe_fetch.socket.getaddrinfo",
+            lambda host, port, **kwargs: [(2, 1, 6, "", ("93.184.216.34", port))],
+        )
 
         from fastapi.testclient import TestClient
         from limiter import rate_limiter
         rate_limiter.reset()
-        api_module.limiter.reset()
         yield TestClient(api_module.app)
 
 
@@ -319,7 +323,7 @@ class TestCrawlEndpoints:
         viewer = db.create_user("crawl_viewer", "pass", "Viewer", role="viewer")
         resp = crawl_client.post(
             "/api/v1/crawl",
-            json={"url": "https://example.com", "user_id": viewer["id"]},
+            json={"url": "https://example.com"}, headers=auth(viewer),
         )
         assert resp.status_code == 403
 
@@ -328,7 +332,7 @@ class TestCrawlEndpoints:
         member = db.create_user("crawl_member", "pass", "Member", role="member")
         resp = crawl_client.post(
             "/api/v1/crawl",
-            json={"url": "https://example.com", "user_id": member["id"]},
+            json={"url": "https://example.com"}, headers=auth(member),
         )
         assert resp.status_code == 403
 
@@ -348,8 +352,7 @@ class TestCrawlEndpoints:
                 "url": "https://example.com",
                 "max_depth": 1,
                 "max_pages": 10,
-                "user_id": admin["id"],
-            },
+            }, headers=auth(admin),
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -365,7 +368,7 @@ class TestCrawlEndpoints:
 
         resp = crawl_client.post(
             "/api/v1/crawl",
-            json={"url": "https://example.com", "user_id": admin["id"]},
+            json={"url": "https://example.com"}, headers=auth(admin),
         )
         assert resp.status_code == 500
         assert "Connection refused" in resp.json()["detail"]
@@ -374,7 +377,7 @@ class TestCrawlEndpoints:
         """GET /api/v1/crawled-urls returns empty list when nothing crawled."""
         admin = db.get_user_by_username("admin")
         resp = crawl_client.get(
-            f"/api/v1/crawled-urls?user_id={admin['id']}",
+            "/api/v1/crawled-urls", headers=auth(admin),
         )
         assert resp.status_code == 200
         assert resp.json()["crawled_urls"] == []
@@ -391,11 +394,11 @@ class TestCrawlEndpoints:
 
         crawl_client.post(
             "/api/v1/crawl",
-            json={"url": "https://example.com", "user_id": admin["id"]},
+            json={"url": "https://example.com"}, headers=auth(admin),
         )
 
         resp = crawl_client.get(
-            f"/api/v1/crawled-urls?user_id={admin['id']}",
+            "/api/v1/crawled-urls", headers=auth(admin),
         )
         urls = resp.json()["crawled_urls"]
         assert len(urls) == 1
@@ -414,7 +417,7 @@ class TestCrawlEndpoints:
 
         crawl_resp = crawl_client.post(
             "/api/v1/crawl",
-            json={"url": "https://example.com", "user_id": admin["id"]},
+            json={"url": "https://example.com"}, headers=auth(admin),
         )
         crawl_id = crawl_resp.json()["crawl_id"]
 
@@ -424,14 +427,14 @@ class TestCrawlEndpoints:
             mock_vs.return_value = mock_store
 
             resp = crawl_client.delete(
-                f"/api/v1/crawled-urls/{crawl_id}?user_id={admin['id']}",
+                f"/api/v1/crawled-urls/{crawl_id}", headers=auth(admin),
             )
         assert resp.status_code == 200
         assert resp.json()["chunks_removed"] == 3
 
         # Record should be gone from the list.
         list_resp = crawl_client.get(
-            f"/api/v1/crawled-urls?user_id={admin['id']}",
+            "/api/v1/crawled-urls", headers=auth(admin),
         )
         assert len(list_resp.json()["crawled_urls"]) == 0
 
@@ -439,7 +442,7 @@ class TestCrawlEndpoints:
         """DELETE /api/v1/crawled-urls/{id} returns 404 for unknown id."""
         admin = db.get_user_by_username("admin")
         resp = crawl_client.delete(
-            f"/api/v1/crawled-urls/nonexistent?user_id={admin['id']}",
+            "/api/v1/crawled-urls/nonexistent", headers=auth(admin),
         )
         assert resp.status_code == 404
 
@@ -450,7 +453,7 @@ class TestCrawlEndpoints:
 
         admin = db.get_user_by_username("admin")
         resp = crawl_client.delete(
-            f"/api/v1/crawled-urls/{record['id']}?user_id={admin['id']}",
+            f"/api/v1/crawled-urls/{record['id']}", headers=auth(admin),
         )
         # Admin is in DEFAULT_TENANT, record is in "other_tenant" — 404.
         assert resp.status_code == 404
@@ -465,6 +468,6 @@ class TestCrawlEndpoints:
         viewer = db.create_user("del_viewer", "pass", "V", role="viewer")
         record = db.create_crawled_url("https://example.com", tenant_id="default")
         resp = crawl_client.delete(
-            f"/api/v1/crawled-urls/{record['id']}?user_id={viewer['id']}",
+            f"/api/v1/crawled-urls/{record['id']}", headers=auth(viewer),
         )
         assert resp.status_code == 403

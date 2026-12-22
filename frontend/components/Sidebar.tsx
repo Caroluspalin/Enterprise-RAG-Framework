@@ -23,7 +23,6 @@ export default function Sidebar({
 }: SidebarProps) {
   const { data: session } = useSession();
   const isAdmin = (session?.user as { role?: string })?.role === "admin";
-  const userId = (session?.user as { id?: string })?.id ?? "anonymous";
 
   const [documents, setDocuments] = useState<Document[]>([]);
   const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
@@ -31,30 +30,26 @@ export default function Sidebar({
   const [loadingSessions, setLoadingSessions] = useState(true);
 
   const fetchDocs = useCallback(async () => {
-    if (userId === "anonymous") {
-      setLoadingDocs(false);
-      return;
-    }
     try {
-      const docs = await listDocuments(userId);
+      const docs = await listDocuments();
       setDocuments(docs);
     } catch {
       // Backend may not be running yet during development.
     } finally {
       setLoadingDocs(false);
     }
-  }, [userId]);
+  }, []);
 
   const fetchSessions = useCallback(async () => {
     try {
-      const sessions = await getSessions(userId);
+      const sessions = await getSessions();
       setChatSessions(sessions);
     } catch {
       // Backend may not be running yet during development.
     } finally {
       setLoadingSessions(false);
     }
-  }, [userId]);
+  }, []);
 
   useEffect(() => {
     fetchDocs();
@@ -83,7 +78,7 @@ export default function Sidebar({
   );
 
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-900">
+    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-900">
       {/* Header */}
       <div className="border-b border-slate-800 px-4 py-4">
         <div className="flex items-center gap-2">

@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useSession } from "next-auth/react";
 import { deleteDocument, listDocuments, fetchAnalytics } from "@/lib/api";
 import type { Document, AnalyticsData } from "@/types";
 import UploadPanel from "@/components/UploadPanel";
@@ -72,9 +71,6 @@ function MiniBarChart({ data }: { data: { date: string; count: number }[] }) {
 // ---------------------------------------------------------------------------
 
 export default function AdminPanel() {
-  const { data: session } = useSession();
-  const userId = (session?.user as { id?: string })?.id;
-
   const [tab, setTab] = useState<Tab>("documents");
 
   // -- Documents state --
@@ -95,14 +91,14 @@ export default function AdminPanel() {
   const fetchDocs = useCallback(async () => {
     try {
       setError(null);
-      const docs = await listDocuments(userId);
+      const docs = await listDocuments();
       setDocuments(docs);
     } catch {
       setError("Failed to load documents. Is the backend running?");
     } finally {
       setLoading(false);
     }
-  }, [userId]);
+  }, []);
 
   useEffect(() => {
     fetchDocs();
@@ -111,7 +107,7 @@ export default function AdminPanel() {
   async function handleDelete(filename: string) {
     setDeleting(filename);
     try {
-      await deleteDocument(filename, userId);
+      await deleteDocument(filename);
       await fetchDocs();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Delete failed.");

@@ -26,6 +26,8 @@ b2b-rag-chatbot/
 │   ├── chain.py                # Builds the RAG chain (retriever + LLM + prompt)
 │   ├── chat.py                 # Terminal chat loop (entry point)
 │   ├── api.py                  # FastAPI backend (SSE streaming, admin, auth, upload)
+│   ├── rbac.py                 # Resolves the caller and checks the role
+│   ├── safe_fetch.py           # Downloader for the crawler, public IPs only
 │   ├── db.py                   # SQLite persistence (users, sessions, messages, api_keys)
 │   └── logger.py               # Shared logging configuration
 ├── frontend/                   # Next.js 15 web UI
@@ -90,13 +92,16 @@ Browser (React / widget.js)
   │ — Sends X-Widget-Key for /api/chat
   ▼
 Next.js (Vercel)
-  │ — NextAuth session check (role === "admin")
-  │ — Injects Authorization: Bearer <INTERNAL_ADMIN_SECRET>
+  │ — NextAuth session check (role === "admin" on admin routes)
+  │ — middleware.ts forwards /api/v1/* and adds
+  │   Authorization: Bearer <INTERNAL_ADMIN_SECRET> + X-User-Id
   ▼
 FastAPI (Render)
+  │ — rbac.py resolves the caller: secret + X-User-Id, JWT or X-Widget-Key.
+  │   A user_id in the URL or body is never trusted.
   │ — Validates INTERNAL_ADMIN_SECRET on admin, register and analytics routes
-  │ — Validates X-Widget-Key (DB hash lookup) on /api/chat
-  │ — Rate limiting (slowapi, per IP)
+  │ — Rate limiting (limiter.py: per user, per key + IP, per key in total)
+  │ — Crawler reaches only public IP addresses (safe_fetch.py)
   │ — CORS restricted to ALLOWED_ORIGINS
   ▼
 SQLite (users, sessions, messages, api_keys)
@@ -116,7 +121,7 @@ SQLite (users, sessions, messages, api_keys)
 | Database | SQLite (users, sessions, messages, api_keys) |
 | Frontend | Next.js 15 (App Router, Tailwind CSS, TypeScript) |
 | Auth | NextAuth v5 (Credentials provider → FastAPI bcrypt verification) |
-| Rate limiting | slowapi |
+| Rate limiting | In-memory sliding window (`limiter.py`) |
 | Widget | Vanilla JS, Shadow DOM, zero dependencies |
 
 ---
@@ -134,7 +139,6 @@ SQLite (users, sessions, messages, api_keys)
 | `chromadb` | Local vector database |
 | `pypdf` | PDF text extraction |
 | `fastapi` + `uvicorn` | Web API |
-| `slowapi` | Rate limiting |
 | `python-dotenv` | Environment variables |
 | `bcrypt` | Password hashing |
 
@@ -153,8 +157,9 @@ OPENAI_API_KEY=sk-...              # Required for embeddings and LLM
 LLM_BACKEND=openai                 # openai | anthropic | ollama
 ALLOWED_ORIGINS=https://...        # Comma-separated CORS origins
 WIDGET_API_KEY=                    # Legacy widget key (fallback)
-CHAT_RATE_LIMIT=5/minute           # Rate limit for /api/chat
-INTERNAL_ADMIN_SECRET=             # Server-to-server secret for admin endpoints
+WIDGET_KEY_LIMIT_PER_MINUTE=60     # Chat messages per minute for one API key
+TRUSTED_PROXY_COUNT=0              # Reverse proxies in front of FastAPI
+INTERNAL_ADMIN_SECRET=             # Server-to-server secret, required for the web UI
 BACKEND_URL=http://localhost:8000  # FastAPI URL (used by Next.js server-side)
 ```
 

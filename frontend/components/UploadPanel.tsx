@@ -1,7 +1,6 @@
 "use client";
 
 import { DragEvent, useRef, useState } from "react";
-import { useSession } from "next-auth/react";
 import { uploadPDF } from "@/lib/api";
 
 interface UploadPanelProps {
@@ -9,7 +8,6 @@ interface UploadPanelProps {
 }
 
 export default function UploadPanel({ onUploadComplete }: UploadPanelProps) {
-  const { data: session } = useSession();
   const [isDragging, setIsDragging] = useState(false);
   const [status, setStatus] = useState<"idle" | "uploading" | "success" | "error">("idle");
   const [message, setMessage] = useState("");
@@ -26,8 +24,7 @@ export default function UploadPanel({ onUploadComplete }: UploadPanelProps) {
     setMessage(`Uploading ${file.name}…`);
 
     try {
-      const userId = session?.user?.id ?? undefined;
-      const res = await uploadPDF(file, userId);
+      const res = await uploadPDF(file);
       setStatus("success");
       setMessage(res.message);
       onUploadComplete();

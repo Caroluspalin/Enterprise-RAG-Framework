@@ -29,8 +29,8 @@ class TestSecurityHeaders:
         assert "camera=()" in resp.headers["Permissions-Policy"]
 
     def test_json_endpoint_has_security_headers(self, client):
-        resp = client.get("/api/v1/chat/sessions?user_id=nobody")
-        assert resp.status_code == 200
+        resp = client.get("/api/v1/chat/sessions")
+        assert resp.status_code == 403
         assert resp.headers["X-Content-Type-Options"] == "nosniff"
         assert resp.headers["X-Frame-Options"] == "DENY"
 

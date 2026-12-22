@@ -684,13 +684,13 @@ def delete_api_key(key_id: str) -> bool:
 def verify_api_key(raw_key: str) -> dict | None:
     """Hash the raw key and look up an active match in the database.
 
-    Returns {"user_id": ..., "label": ..., "organization_id": ...} on
-    success, None if invalid or revoked.
+    Returns {"id": ..., "user_id": ..., "label": ..., "organization_id": ...,
+    "role": ...} on success, None if invalid or revoked.
     """
     key_hash = _hash_api_key(raw_key)
     with _connect() as conn:
         row = conn.execute(
-            "SELECT user_id, label, organization_id, role FROM api_keys "
+            "SELECT id, user_id, label, organization_id, role FROM api_keys "
             "WHERE key_hash = ? AND is_active = 1",
             (key_hash,),
         ).fetchone()

@@ -3,6 +3,8 @@
  *
  * Runs on every request to enforce authentication.
  *
+ * - /api/v1/* is forwarded to the FastAPI backend, with the logged-in user's
+ *   identity attached (see forwardToBackend).
  * - Unauthenticated users are redirected to /login.
  * - Already-authenticated users visiting /login are redirected to /.
  * - /api/auth/* is excluded so NextAuth's own route handler can respond.
@@ -10,7 +12,7 @@
  *   CSP so it can be embedded in allowed origins.
  */
 import { auth } from "./auth";
-import { NextResponse } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
 
 /**
  * Origins allowed to embed the /widget route in an iframe.
@@ -21,9 +23,45 @@ import { NextResponse } from "next/server";
  */
 const ALLOWED_ORIGINS = process.env.WIDGET_ALLOWED_ORIGINS ?? "*";
 
+/** The FastAPI backend URL and the secret shared with it (server-side only). */
+const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:8000";
+const ADMIN_SECRET = process.env.INTERNAL_ADMIN_SECRET ?? "";
+
+/**
+ * Forward a browser request to FastAPI.
+ *
+ * FastAPI trusts the X-User-Id header only together with the shared secret, and
+ * both are set here, on the server.  Whatever the browser sent under the same
+ * names is dropped first, so a user cannot claim to be somebody else.
+ */
+function forwardToBackend(req: NextRequest, userId: string | undefined) {
+  const { pathname, search } = req.nextUrl;
+  const headers = new Headers(req.headers);
+  headers.delete("authorization");
+  headers.delete("x-user-id");
+  headers.delete("cookie");
+
+  if (userId) {
+    headers.delete("x-widget-key");
+    headers.set("authorization", `Bearer ${ADMIN_SECRET}`);
+    headers.set("x-user-id", userId);
+  } else if (!(pathname === "/api/v1/chat" && headers.has("x-widget-key"))) {
+    // The public /widget page may chat with its API key.  Nothing else is open.
+    return NextResponse.json({ detail: "Login required." }, { status: 401 });
+  }
+
+  return NextResponse.rewrite(new URL(pathname + search, BACKEND_URL), {
+    request: { headers },
+  });
+}
+
 export default auth((req) => {
   const isLoggedIn = !!req.auth;
   const { pathname } = req.nextUrl;
+
+  if (pathname.startsWith("/api/v1/")) {
+    return forwardToBackend(req, req.auth?.user?.id);
+  }
 
   // Let NextAuth handle its own API routes without interference.
   if (pathname.startsWith("/api/auth")) return NextResponse.next();

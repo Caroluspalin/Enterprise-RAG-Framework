@@ -4,7 +4,7 @@
 
 > Ask your company documents anything — and get cited, grounded answers in seconds.
 
-A production-ready Retrieval-Augmented Generation (RAG) chatbot that turns an internal PDF library into a conversational knowledge base. Ships with a streaming web UI, chat history, role-based authentication, an admin panel for document management, an embeddable widget, and a terminal chat interface. Built with LangChain, ChromaDB, FastAPI, and Next.js — runs entirely on your own infrastructure.
+A Retrieval-Augmented Generation (RAG) chatbot that turns an internal PDF library into a conversational knowledge base. Ships with a streaming web UI, chat history, role-based authentication, an admin panel for document management, an embeddable widget, and a terminal chat interface. Built with LangChain, ChromaDB, FastAPI, and Next.js — runs entirely on your own infrastructure.
 
 ---
 
@@ -24,11 +24,11 @@ A production-ready Retrieval-Augmented Generation (RAG) chatbot that turns an in
 - Sessions are **auto-titled** from the first user question
 - **"New chat"** button starts a fresh conversation
 - **Delete sessions** with a trash icon on hover
-- History is tied to the authenticated user (via NextAuth email)
+- Sessions belong to the logged-in user: nobody else can list, read or delete them
 
 ### Authentication & Access Control
 - **Role-based login** powered by Auth.js (next-auth v5)
-- Two roles out of the box: `user` (chat only) and `admin` (full management)
+- Four roles: `owner` and `admin` (manage documents), `member` (chat) and `viewer` (list documents)
 - All routes protected by Next.js middleware — unauthenticated users are redirected to the login page immediately, server-side
 
 ### Admin Panel
@@ -49,7 +49,7 @@ A production-ready Retrieval-Augmented Generation (RAG) chatbot that turns an in
 - Chunk-level metadata (filename, page number) preserved for precise source citations
 
 ### Semantic Vector Search
-- Embeddings stored in a **local ChromaDB** instance — data never leaves your machine
+- Embeddings stored in a **local ChromaDB** instance on your own disk (the text is sent to OpenAI to be embedded)
 - Configurable `TOP_K`, `CHUNK_SIZE`, and `CHUNK_OVERLAP` for tuning retrieval quality
 - Persistent storage survives restarts; re-ingest only what changed
 
@@ -125,7 +125,6 @@ Create `frontend/.env.local`:
 AUTH_SECRET=<random-string-min-32-chars>   # generate with: openssl rand -base64 32
 INTERNAL_ADMIN_SECRET=<same value as in the backend .env>
 BACKEND_URL=http://localhost:8000          # optional, this is the default
-NEXT_PUBLIC_API_URL=http://localhost:8000  # optional, this is the default
 ```
 
 ### Creating the first admin
@@ -214,6 +213,8 @@ b2b-rag-chatbot/
 ├── chroma_db/                 # Persisted vector store (auto-created on first ingest)
 ├── src/
 │   ├── api.py                 # FastAPI — SSE chat, PDF upload, documents, sessions
+│   ├── rbac.py                # Who is calling and what they may do
+│   ├── safe_fetch.py          # Downloader that reaches only the public internet
 │   ├── db.py                  # SQLite chat history — sessions & messages
 │   ├── ingest.py              # PDF loader, chunker, embedder, SHA-256 deduplicator
 │   ├── retriever.py           # ChromaDB wrapper exposing a LangChain retriever
@@ -242,7 +243,7 @@ b2b-rag-chatbot/
 │   ├── lib/api.ts             # Fetch wrappers for the FastAPI backend
 │   ├── types/index.ts         # Shared TypeScript types
 │   ├── auth.ts                # Auth.js config (Credentials provider, role callbacks)
-│   └── middleware.ts          # Route protection + widget CSP headers
+│   └── middleware.ts          # Route protection, forwarding to FastAPI, widget CSP headers
 ├── eval_questions.json        # Test cases for evaluate.py
 ├── .env.example               # All configurable backend parameters with defaults
 └── requirements.txt           # Python dependencies
@@ -291,15 +292,32 @@ PDFs (drag-and-drop in Admin Panel or CLI)
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/api/chat` | Streaming SSE chat (optionally persists to session) |
-| `POST` | `/api/chat/sessions` | Create a new chat session |
-| `GET` | `/api/chat/sessions?user_id=X` | List sessions for a user |
-| `GET` | `/api/chat/sessions/{id}` | Get session metadata and messages |
-| `DELETE` | `/api/chat/sessions/{id}` | Delete a session and its messages |
-| `POST` | `/api/upload` | Upload and ingest a PDF |
-| `GET` | `/api/documents` | List files in the vector store |
-| `DELETE` | `/api/documents/{filename}` | Remove a file's embeddings + file from disk |
-| `GET` | `/api/health` | Health check |
+| `POST` | `/api/v1/chat` | Streaming SSE chat (optionally persists to session) |
+| `POST` | `/api/v1/chat/sessions` | Create a new chat session |
+| `GET` | `/api/v1/chat/sessions` | List your own sessions |
+| `GET` | `/api/v1/chat/sessions/{id}` | Get session metadata and messages |
+| `DELETE` | `/api/v1/chat/sessions/{id}` | Delete a session and its messages |
+| `POST` | `/api/v1/upload` | Upload and ingest a PDF |
+| `GET` | `/api/v1/documents` | List files in the vector store |
+| `DELETE` | `/api/v1/documents/{filename}` | Remove a file's embeddings + file from disk |
+| `POST` | `/api/v1/crawl` | Crawl a public website into the vector store |
+| `GET` | `/api/v1/health` | Health check |
+
+### Who is calling?
+
+The backend accepts three kinds of proof, checked in [`src/rbac.py`](src/rbac.py):
+
+| Caller | Proof |
+|---|---|
+| Web UI | `INTERNAL_ADMIN_SECRET` + `X-User-Id`, added by `frontend/middleware.ts` on the server after it has checked the login |
+| API client | Signed JWT in `Authorization: Bearer` |
+| Embedded widget | API key in `X-Widget-Key` |
+
+A user id in the URL or body proves nothing and is ignored. Roles are read from the database on every request, so removing a user takes effect immediately.
+
+The widget key is visible in the page source of the site that uses it. It can chat, but it cannot open chat history, and its use is limited per visitor and in total.
+
+The crawler connects only to public IP addresses. The check is made when the socket is opened, so redirects and changing DNS answers are covered too ([`src/safe_fetch.py`](src/safe_fetch.py)).
 
 ---
 
@@ -322,8 +340,10 @@ All backend settings live in `.env`:
 | `CHAT_DB_PATH` | `./chat_history.db` | SQLite database for chat history |
 | `ADMIN_USERNAME` | `admin` | Username of the first admin |
 | `ADMIN_PASSWORD` | — | Password of the first admin, at least 12 characters; no user is created without it |
-| `INTERNAL_ADMIN_SECRET` | — | Shared secret between Next.js and FastAPI, required for admin endpoints |
+| `INTERNAL_ADMIN_SECRET` | — | Shared secret between Next.js and FastAPI, required for the web UI |
 | `JWT_SECRET` | random per process | Signs JWT access tokens; set a fixed value in production |
+| `WIDGET_KEY_LIMIT_PER_MINUTE` | `60` | Chat messages per minute for one API key, all visitors together |
+| `TRUSTED_PROXY_COUNT` | `0` | Reverse proxies in front of FastAPI; `0` ignores `X-Forwarded-For` |
 | `WIDGET_ALLOWED_ORIGINS` | `*` | Origins allowed to embed `/widget` (space-separated) |
 
 Frontend settings live in `frontend/.env.local`:
@@ -333,7 +353,6 @@ Frontend settings live in `frontend/.env.local`:
 | `AUTH_SECRET` | Auth.js session encryption key (min 32 chars) |
 | `INTERNAL_ADMIN_SECRET` | Same value as in the backend, used only server-side |
 | `BACKEND_URL` | FastAPI URL used by Next.js server code (default: `http://localhost:8000`) |
-| `NEXT_PUBLIC_API_URL` | FastAPI backend URL (default: `http://localhost:8000`) |
 
 ---
 
@@ -346,7 +365,7 @@ pip install pytest pytest-mock pytest-cov httpx fpdf2
 python -m pytest tests/ -q
 ```
 
-A CI pipeline (GitHub Actions) runs these tests plus a Bandit security scan on every push to `master` and on pull requests.
+A CI pipeline (GitHub Actions) runs these tests, a Bandit scan, dependency audits (pip-audit, npm audit) and the frontend build on every push to `master` and on pull requests.
 
 ---
 
@@ -370,7 +389,7 @@ Results are printed as a per-question table and an aggregate summary.
 
 | Layer | Technology |
 |---|---|
-| Orchestration | LangChain 0.3 |
+| Orchestration | LangChain 1.x |
 | Vector store | ChromaDB (local, persistent) |
 | Embeddings | OpenAI `text-embedding-3-small` |
 | LLM | GPT-4o / Claude Sonnet / Llama 3 |

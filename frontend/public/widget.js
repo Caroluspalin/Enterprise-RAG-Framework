@@ -641,7 +641,6 @@
         question: question.trim(),
         history: history,
         session_id: sessionId,
-        user_id: "widget-" + sessionId.slice(0, 8),
       }),
     })
       .then(function (res) {

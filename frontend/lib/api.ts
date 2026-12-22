@@ -2,8 +2,9 @@
  * api.ts
  *
  * Thin wrappers around the FastAPI backend.
- * All requests go through Next.js rewrites (/api/* -> FastAPI) so no
- * hardcoded origin is needed in the browser bundle.
+ * All requests go to /api/v1/* on our own origin.  middleware.ts forwards them
+ * to FastAPI and adds the logged-in user's identity, so nothing here says who
+ * the user is.
  */
 
 import type { Source, Document, ChatSession, PersistedMessage, AnalyticsData } from "@/types";
@@ -34,7 +35,6 @@ export async function* streamChat(
   question: string,
   history: ChatHistoryMessage[],
   sessionId?: string,
-  userId?: string,
 ): AsyncGenerator<SSEEvent> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -53,7 +53,6 @@ export async function* streamChat(
       question,
       history,
       session_id: sessionId ?? null,
-      user_id: userId ?? "anonymous",
     }),
   });
 
@@ -96,11 +95,8 @@ export async function* streamChat(
 // Documents
 // ---------------------------------------------------------------------------
 
-export async function listDocuments(userId?: string): Promise<Document[]> {
-  const url = userId
-    ? `/api/v1/documents?user_id=${encodeURIComponent(userId)}`
-    : "/api/v1/documents";
-  const res = await fetch(url);
+export async function listDocuments(): Promise<Document[]> {
+  const res = await fetch("/api/v1/documents");
   if (!res.ok) throw new Error("Failed to fetch document list");
   const data = await res.json();
   return data.documents as Document[];
@@ -108,12 +104,8 @@ export async function listDocuments(userId?: string): Promise<Document[]> {
 
 export async function deleteDocument(
   filename: string,
-  userId?: string,
 ): Promise<{ message: string; chunks_removed: number }> {
-  const url = userId
-    ? `/api/v1/documents/${encodeURIComponent(filename)}?user_id=${encodeURIComponent(userId)}`
-    : `/api/v1/documents/${encodeURIComponent(filename)}`;
-  const res = await fetch(url, {
+  const res = await fetch(`/api/v1/documents/${encodeURIComponent(filename)}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -131,23 +123,18 @@ export async function deleteDocument(
 // Chat sessions (history)
 // ---------------------------------------------------------------------------
 
-export async function createSession(
-  userId: string,
-  title?: string,
-): Promise<ChatSession> {
+export async function createSession(title?: string): Promise<ChatSession> {
   const res = await fetch("/api/v1/chat/sessions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ user_id: userId, title: title ?? "New chat" }),
+    body: JSON.stringify({ title: title ?? "New chat" }),
   });
   if (!res.ok) throw new Error("Failed to create session");
   return res.json();
 }
 
-export async function getSessions(userId: string): Promise<ChatSession[]> {
-  const res = await fetch(
-    `/api/v1/chat/sessions?user_id=${encodeURIComponent(userId)}`,
-  );
+export async function getSessions(): Promise<ChatSession[]> {
+  const res = await fetch("/api/v1/chat/sessions");
   if (!res.ok) throw new Error("Failed to fetch sessions");
   const data = await res.json();
   return data.sessions as ChatSession[];
@@ -188,12 +175,9 @@ export async function fetchAnalytics(days: number = 30): Promise<AnalyticsData> 
 // Upload
 // ---------------------------------------------------------------------------
 
-export async function uploadPDF(file: File, userId?: string): Promise<{ message: string }> {
+export async function uploadPDF(file: File): Promise<{ message: string }> {
   const form = new FormData();
   form.append("file", file);
-  // Backend RBAC resolves role from user_id (form field → DB lookup).
-  // Without this, the upload endpoint returns 403 for non-anonymous roles.
-  if (userId) form.append("user_id", userId);
 
   const res = await fetch("/api/v1/upload", {
     method: "POST",

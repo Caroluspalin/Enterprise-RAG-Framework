@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { useSession } from "next-auth/react";
 import { v4 as uuidv4 } from "uuid";
 import {
   streamChat,
@@ -14,9 +13,6 @@ import ChatWindow from "@/components/ChatWindow";
 import ChatInput from "@/components/ChatInput";
 
 export default function Home() {
-  const { data: authSession } = useSession();
-  const userId = (authSession?.user as { id?: string })?.id ?? "anonymous";
-
   const [messages, setMessages] = useState<Message[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -74,7 +70,7 @@ export default function Home() {
       let sessionId = activeSessionId;
       if (!sessionId) {
         try {
-          const newSession = await createSession(userId);
+          const newSession = await createSession();
           sessionId = newSession.id;
           setActiveSessionId(sessionId);
           // Tell sidebar to re-fetch so the new session appears.
@@ -112,7 +108,6 @@ export default function Home() {
           question,
           history,
           sessionId ?? undefined,
-          userId,
         )) {
           if (event.type === "token") {
             setMessages((prev) =>
@@ -152,7 +147,7 @@ export default function Home() {
         setIsStreaming(false);
       }
     },
-    [isStreaming, messages, activeSessionId, userId],
+    [isStreaming, messages, activeSessionId],
   );
 
   return (

@@ -37,7 +37,7 @@ import json
 import os
 import shutil
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Literal
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
@@ -47,9 +47,6 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from pydantic import BaseModel, Field
-from slowapi import Limiter
-from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
 load_dotenv()
 
@@ -61,7 +58,6 @@ from db import (
     create_crawled_url,
     create_session,
     create_user,
-    delete_api_key,
     delete_crawled_url,
     delete_session,
     delete_user,
@@ -70,7 +66,6 @@ from db import (
     get_messages,
     get_session,
     get_sessions,
-    get_user_by_id,
     get_user_by_username,
     init_db,
     list_api_keys,
@@ -78,12 +73,11 @@ from db import (
     list_users,
     revoke_api_key,
     update_session_title,
-    verify_api_key,
     verify_user,
 )
 
 # Default tenant for requests that don't carry an organisation context
-# (e.g. anonymous widget calls before multi-tenant is fully rolled out).
+# (users and API keys that are not assigned to an organisation).
 DEFAULT_TENANT = "default"
 from audit import get_audit_logs, log_event
 from billing import UsageLimitExceeded, check_and_track_usage
@@ -91,19 +85,14 @@ from chain import SYSTEM_PROMPT, load_llm
 from limiter import rate_limiter
 from logger import get_logger
 from retriever import get_retriever
-from rbac import require_role
+from rbac import Identity, require_role, require_user, secrets_match
+from safe_fetch import check_public_url
 from security import SecurityHeadersMiddleware
-from vectorstore import get_vector_store, reset_vector_store
+from vectorstore import get_vector_store
 
 log = get_logger("api")
 
 DOCS_PATH = Path(os.getenv("DOCS_PATH", "./docs"))
-
-# Widget API key — POST /api/chat requires a valid X-Widget-Key header.
-# Keys are verified against SHA-256 hashes stored in the api_keys table.
-# The legacy WIDGET_API_KEY env var is still supported as a fallback so
-# existing deployments keep working until keys are migrated to the DB.
-WIDGET_API_KEY_LEGACY = os.getenv("WIDGET_API_KEY", "")
 
 # CORS — read allowed origins from env, fall back to localhost for development.
 _allowed_origins_raw = os.getenv("ALLOWED_ORIGINS", "")
@@ -112,9 +101,6 @@ ALLOWED_ORIGINS: list[str] = (
     if _allowed_origins_raw
     else ["http://localhost:3000", "http://127.0.0.1:3000"]
 )
-
-# Rate limiting — max requests per minute for the /api/chat endpoint.
-CHAT_RATE_LIMIT = os.getenv("CHAT_RATE_LIMIT", "5/minute")
 
 # Server-to-server secret for admin endpoints.  Next.js sends this in the
 # Authorization header when calling /api/admin/* routes.  Without it, no
@@ -125,7 +111,6 @@ INTERNAL_ADMIN_SECRET = os.getenv("INTERNAL_ADMIN_SECRET", "")
 # genuinely originate from Stripe and have not been tampered with.
 # Leave empty in development; events are passed through unvalidated.
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
-
 
 
 # ---------------------------------------------------------------------------
@@ -143,23 +128,7 @@ async def lifespan(application: FastAPI):
     yield
 
 
-# Rate limiter keyed by client IP address.
-limiter = Limiter(key_func=get_remote_address)
-
 app = FastAPI(title="B2B RAG API", version="1.0.0", lifespan=lifespan)
-app.state.limiter = limiter
-
-
-@app.exception_handler(RateLimitExceeded)
-async def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
-    """Return a JSON 429 instead of slowapi's default plain-text response."""
-    from fastapi.responses import JSONResponse
-    return JSONResponse(
-        status_code=429,
-        content={"detail": "Rate limit exceeded. Please try again later."},
-    )
-
-
 
 # CORS — origins are read from the ALLOWED_ORIGINS env var (comma-separated).
 # In development the default includes localhost:3000.
@@ -238,49 +207,34 @@ def _invalidate_components():
 # Tenant resolution — determines which organisation a request belongs to
 # ---------------------------------------------------------------------------
 
-def _resolve_tenant_id(
-    user_id: str | None = None,
-    api_key_info: dict | None = None,
-) -> str:
-    """Determine the tenant (organization_id) for the current request.
-
-    Resolution order:
-      1. API key's organization_id (widget requests carry the key's org).
-      2. Authenticated user's organization_id from the database.
-      3. Falls back to DEFAULT_TENANT for anonymous / org-less users.
-    """
-    # API key takes precedence — widgets are bound to a specific org.
-    if api_key_info and api_key_info.get("organization_id"):
-        return api_key_info["organization_id"]
-
-    if user_id and user_id != "anonymous":
-        user = get_user_by_id(user_id)
-        if user and user.get("organization_id"):
-            return user["organization_id"]
-
-    return DEFAULT_TENANT
+def _resolve_tenant_id(identity: Identity) -> str:
+    """Return the caller's organisation, or DEFAULT_TENANT if they have none."""
+    return identity.organization_id or DEFAULT_TENANT
 
 
 # ---------------------------------------------------------------------------
 # Request / response models
 # ---------------------------------------------------------------------------
 
+# Upper bounds on what one request can send to the LLM.  The widget key is
+# public, so the size of a request must not be the caller's decision.
+MAX_QUESTION_CHARS = 4_000
+MAX_HISTORY_MESSAGES = 20
+MAX_MESSAGE_CHARS = 20_000
+
+
 class ChatMessage(BaseModel):
-    role: str   # "user" or "assistant"
-    content: str
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=MAX_MESSAGE_CHARS)
 
 
 class ChatRequest(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     history: list[ChatMessage] = []
     session_id: str | None = Field(
         default=None,
         description="Optional session ID. When provided, the question and answer "
         "are persisted to the database under this session.",
-    )
-    user_id: str = Field(
-        default="anonymous",
-        description="User identifier. Used when creating a new session on-the-fly.",
     )
 
 
@@ -314,11 +268,8 @@ async def _stream_sse(
     if session_id:
         session = await asyncio.to_thread(get_session, session_id)
         if not session:
-            await asyncio.to_thread(create_session, user_id, auto_title_from_question(question))
-            # create_session generates a random ID; we need to use the caller's ID.
-            # Re-create with the explicit ID by inserting directly.
-            # Simpler: let the caller create the session first. But to keep the
-            # API forgiving, we create it here with the supplied ID.
+            # The widget picks its own session ID, so the row is created here
+            # with that ID instead of a generated one.
             session = await asyncio.to_thread(
                 _ensure_session, session_id, user_id, question
             )
@@ -337,7 +288,7 @@ async def _stream_sse(
 
     # Convert the client-supplied history to LangChain message objects.
     lc_history = []
-    for msg in history:
+    for msg in history[-MAX_HISTORY_MESSAGES:]:
         if msg.role == "user":
             lc_history.append(HumanMessage(content=msg.content))
         else:
@@ -406,30 +357,52 @@ def _ensure_session(session_id: str, user_id: str, question: str) -> dict:
 # Tier-aware rate limiting helper
 # ---------------------------------------------------------------------------
 
-def _resolve_tier(user_id: str | None, role: str | None = None) -> str:
-    """Determine the rate-limit tier for a given user.
+# One widget key is shared by every visitor of a site.  Each visitor gets the
+# normal per-minute limit, and this caps what the key can use in total.
+WIDGET_KEY_LIMIT_PER_MINUTE = int(os.getenv("WIDGET_KEY_LIMIT_PER_MINUTE", "60"))
 
-    Admin users are exempt from rate limiting (returns 'ADMIN').
-    If the user is found in the database, their stored tier is used.
-    Falls back to FREE_USER for anonymous or unknown users.
+# How many reverse proxies sit in front of this server.  With 0, the
+# X-Forwarded-For header is ignored, because anyone can send it.
+TRUSTED_PROXY_COUNT = int(os.getenv("TRUSTED_PROXY_COUNT", "0"))
+
+
+def _client_ip(request: Request) -> str:
+    """Return the caller's IP address.
+
+    Each proxy appends the address it received the request from, so with N
+    trusted proxies the Nth entry from the end is the last one that was not
+    written by the caller.
     """
-    if role == "admin":
-        return "ADMIN"
-    if user_id and user_id != "anonymous":
-        user = get_user_by_id(user_id)
-        if user:
-            if user["role"] == "admin":
-                return "ADMIN"
-            return user.get("tier", "FREE_USER")
-    return "FREE_USER"
+    if TRUSTED_PROXY_COUNT > 0:
+        header = request.headers.get("X-Forwarded-For", "")
+        hops = [hop.strip() for hop in header.split(",") if hop.strip()]
+        if len(hops) >= TRUSTED_PROXY_COUNT:
+            return hops[-TRUSTED_PROXY_COUNT]
+    return request.client.host if request.client else "unknown"
 
 
-def _apply_rate_limit(key: str, tier: str) -> dict[str, str]:
+def _limit_chat(request: Request, identity: Identity) -> dict[str, str]:
+    """Apply the chat rate limit to a verified caller.
+
+    The key comes from the identity and the IP, never from the request body:
+    a caller who could choose the key could reset the limit at will.
+    """
+    if identity.kind == "user":
+        tier = "ADMIN" if identity.role == "admin" else identity.tier
+        return _apply_rate_limit(f"user:{identity.id}", tier)
+    headers = _apply_rate_limit(f"key:{identity.id}:{_client_ip(request)}", identity.tier)
+    _apply_rate_limit(f"key:{identity.id}", "WIDGET_KEY", WIDGET_KEY_LIMIT_PER_MINUTE)
+    return headers
+
+
+def _apply_rate_limit(
+    key: str, tier: str, max_requests: int | None = None,
+) -> dict[str, str]:
     """Check the rate limiter and raise HTTP 429 if exceeded.
 
     Returns a dict of rate-limit headers to include in the response.
     """
-    allowed, limit, remaining = rate_limiter.check(key, tier)
+    allowed, limit, remaining = rate_limiter.check(key, tier, max_requests=max_requests)
     headers = {
         "X-RateLimit-Limit": str(limit),
         "X-RateLimit-Remaining": str(remaining),
@@ -447,29 +420,24 @@ def _apply_rate_limit(key: str, tier: str) -> dict[str, str]:
 # Endpoints
 # ---------------------------------------------------------------------------
 
-@v1_router.post(
-    "/chat",
-    dependencies=[Depends(require_role(["owner", "admin", "member"]))],
-)
-async def chat(request: Request, req: ChatRequest):
-    # Validate the X-Widget-Key header to prevent unauthenticated abuse
-    # of the LLM.  First check the database for a matching active key,
-    # then fall back to the legacy env var for backwards compatibility.
-    api_key_info: dict | None = None
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-        if not api_key_info and client_key != WIDGET_API_KEY_LEGACY:
-            raise HTTPException(status_code=403, detail="Invalid or revoked API key.")
-    elif WIDGET_API_KEY_LEGACY:
-        # No key provided but a legacy key is configured — require it.
-        raise HTTPException(status_code=403, detail="Missing widget API key.")
+@v1_router.post("/chat")
+async def chat(
+    request: Request,
+    req: ChatRequest,
+    identity: Identity = Depends(require_role(["owner", "admin", "member"])),
+):
+    # Rate limit first, so that refused requests do not use up the quota.
+    rl_headers = _limit_chat(request, identity)
 
-    # Resolve the tenant for this request so the retriever only sees
-    # documents belonging to the caller's organisation.
-    tenant_id = await asyncio.to_thread(
-        _resolve_tenant_id, req.user_id, api_key_info,
-    )
+    # Writing into someone else's conversation looks the same as writing into
+    # one that does not exist.
+    if req.session_id:
+        session = await asyncio.to_thread(get_session, req.session_id)
+        if session and session["user_id"] != identity.owner_id:
+            raise HTTPException(status_code=404, detail="Session not found.")
+
+    # The tenant decides which documents the retriever can see.
+    tenant_id = _resolve_tenant_id(identity)
 
     # Billing gate — block the request before any LLM or retriever work
     # if the organisation has exhausted its monthly quota.
@@ -484,19 +452,14 @@ async def chat(request: Request, req: ChatRequest):
             f"Limit: {exc.limit}, used: {exc.current}. Please upgrade.",
         )
 
-    # Tier-aware rate limiting — keyed by user_id (or IP for anonymous).
-    rate_key = req.user_id if req.user_id != "anonymous" else (
-        request.client.host if request.client else "unknown"
-    )
-    tier = await asyncio.to_thread(_resolve_tier, req.user_id)
-    rl_headers = _apply_rate_limit(rate_key, tier)
-
     log.info(
         "Chat | question=%r history_len=%d session_id=%s tenant=%s",
         req.question, len(req.history), req.session_id, tenant_id,
     )
     return StreamingResponse(
-        _stream_sse(req.question, req.history, req.session_id, req.user_id, tenant_id),
+        _stream_sse(
+            req.question, req.history, req.session_id, identity.owner_id, tenant_id,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -506,28 +469,31 @@ async def chat(request: Request, req: ChatRequest):
     )
 
 
-@v1_router.post(
-    "/upload",
-    dependencies=[Depends(require_role(["owner", "admin"]))],
-)
+def _safe_pdf_name(name: str) -> str:
+    """Return name if it is a plain PDF filename, otherwise raise HTTP 400.
+
+    The name becomes part of a path on disk, so it must not be able to point
+    outside DOCS_PATH ("../../etc/x.pdf") or to a hidden file.
+    """
+    if not name.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are accepted.")
+    if name.startswith(".") or any(c in "/\\" or not c.isprintable() for c in name):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    return name
+
+
+@v1_router.post("/upload")
 async def upload(
     request: Request,
     file: UploadFile = File(...),
-    user_id: str = "anonymous",
+    identity: Identity = Depends(require_role(["owner", "admin"])),
 ):
     """Save an uploaded PDF to DOCS_PATH and ingest it into ChromaDB.
 
     The document is tagged with the uploader's organization so it is only
     visible to users in the same tenant.
     """
-    # Resolve tenant from user or API key before touching the file.
-    api_key_info: dict | None = None
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-    tenant_id = await asyncio.to_thread(
-        _resolve_tenant_id, user_id, api_key_info,
-    )
+    tenant_id = _resolve_tenant_id(identity)
 
     # Billing gate — reject upload before writing to disk if quota exhausted.
     try:
@@ -541,42 +507,38 @@ async def upload(
             f"Limit: {exc.limit}, used: {exc.current}. Please upgrade.",
         )
 
-    # Rate limit uploads by IP — there is no authenticated user context here.
-    upload_key = request.client.host if request.client else "unknown"
-    tier = "FREE_USER"
-    _apply_rate_limit(f"upload:{upload_key}", tier)
+    _apply_rate_limit(f"upload:{identity.owner_id}", "FREE_USER")
 
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are accepted.")
+    filename = _safe_pdf_name(file.filename or "")
 
     DOCS_PATH.mkdir(parents=True, exist_ok=True)
-    dest = DOCS_PATH / file.filename
+    dest = DOCS_PATH / filename
 
     with open(dest, "wb") as f:
         shutil.copyfileobj(file.file, f)
 
     size_kb = round(dest.stat().st_size / 1024, 1)
-    log.info("PDF received: %s (%.1f KB) tenant=%s", file.filename, size_kb, tenant_id)
+    log.info("PDF received: %s (%.1f KB) tenant=%s", filename, size_kb, tenant_id)
 
     # Ingestion is CPU/IO-bound — run it in a thread so we don't block the loop.
     try:
         await asyncio.to_thread(_ingest_pdf, dest, tenant_id)
     except Exception as exc:
-        log.exception("Ingestion failed for %s", file.filename)
+        log.exception("Ingestion failed for %s", filename)
         raise HTTPException(status_code=500, detail=f"Ingestion failed: {exc}") from exc
 
     # No need to invalidate components — retrievers are created per-tenant
     # on each request, so new documents are picked up automatically.
 
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     org_id = tenant_id if tenant_id != DEFAULT_TENANT else None
     await asyncio.to_thread(
         log_event, None, "DOC_UPLOADED", ip,
-        {"filename": file.filename, "size_kb": size_kb, "tenant_id": tenant_id},
+        {"filename": filename, "size_kb": size_kb, "tenant_id": tenant_id},
         organization_id=org_id,
     )
 
-    return {"message": f"'{file.filename}' ingested successfully."}
+    return {"message": f"'{filename}' ingested successfully."}
 
 
 def _ingest_pdf(pdf_path: Path, tenant_id: str = DEFAULT_TENANT) -> None:
@@ -620,24 +582,17 @@ def _ingest_pdf(pdf_path: Path, tenant_id: str = DEFAULT_TENANT) -> None:
     log.info("Ingested %s | chunks=%d tenant=%s", pdf_path.name, len(chunks), tenant_id)
 
 
-@v1_router.get(
-    "/documents",
-    dependencies=[Depends(require_role(["owner", "admin", "member", "viewer"]))],
-)
-async def list_documents(request: Request, user_id: str = "anonymous"):
+@v1_router.get("/documents")
+async def list_documents(
+    identity: Identity = Depends(require_role(["owner", "admin", "member", "viewer"])),
+):
     """Return unique filenames currently in the vector store for the caller's tenant.
 
     Reading from the vector store (not just DOCS_PATH) ensures the list
     accurately reflects what the RAG pipeline can actually retrieve from.
     Only documents belonging to the caller's organisation are returned.
     """
-    api_key_info: dict | None = None
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-    tenant_id = await asyncio.to_thread(
-        _resolve_tenant_id, user_id, api_key_info,
-    )
+    tenant_id = _resolve_tenant_id(identity)
 
     def _query_store():
         try:
@@ -664,23 +619,18 @@ async def list_documents(request: Request, user_id: str = "anonymous"):
     return {"documents": documents}
 
 
-@v1_router.delete(
-    "/documents/{filename}",
-    dependencies=[Depends(require_role(["owner", "admin"]))],
-)
-async def delete_document(request: Request, filename: str, user_id: str = "anonymous"):
+@v1_router.delete("/documents/{filename}")
+async def delete_document(
+    request: Request,
+    filename: str,
+    identity: Identity = Depends(require_role(["owner", "admin"])),
+):
     """Remove all vector store embeddings for filename within the caller's tenant.
 
     Only deletes chunks that belong to the caller's organisation — other
     tenants' data with the same filename is never touched.
     """
-    api_key_info: dict | None = None
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-    tenant_id = await asyncio.to_thread(
-        _resolve_tenant_id, user_id, api_key_info,
-    )
+    tenant_id = _resolve_tenant_id(identity)
 
     def _delete_from_store():
         try:
@@ -703,11 +653,11 @@ async def delete_document(request: Request, filename: str, user_id: str = "anony
 
     # Also remove the physical file so it cannot be re-ingested accidentally.
     disk_path = DOCS_PATH / filename
-    if disk_path.exists():
+    if disk_path.parent == DOCS_PATH and disk_path.is_file():
         disk_path.unlink()
         log.info("Deleted file from disk: %s", disk_path)
 
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     org_id = tenant_id if tenant_id != DEFAULT_TENANT else None
     await asyncio.to_thread(
         log_event, None, "DOC_DELETED", ip,
@@ -729,28 +679,26 @@ class CrawlRequest(BaseModel):
     url: str = Field(..., description="The starting URL to crawl.")
     max_depth: int = Field(default=3, ge=0, le=5, description="Maximum link depth from the start URL.")
     max_pages: int = Field(default=50, ge=1, le=200, description="Maximum number of pages to crawl.")
-    user_id: str = "anonymous"
 
 
-@v1_router.post(
-    "/crawl",
-    dependencies=[Depends(require_role(["owner", "admin"]))],
-)
-async def crawl_url(request: Request, req: CrawlRequest):
+@v1_router.post("/crawl")
+async def crawl_url(
+    request: Request,
+    req: CrawlRequest,
+    identity: Identity = Depends(require_role(["owner", "admin"])),
+):
     """Crawl a website, extract text, and index it into the vector store.
 
     The crawl runs synchronously in a thread pool worker.  The response
     is returned only after the crawl completes (or fails).  For very large
     sites, the caller should set max_pages to a reasonable limit.
     """
-    # Resolve tenant from user or API key.
-    api_key_info: dict | None = None
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-    tenant_id = await asyncio.to_thread(
-        _resolve_tenant_id, req.user_id, api_key_info,
-    )
+    try:
+        await asyncio.to_thread(check_public_url, req.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    tenant_id = _resolve_tenant_id(identity)
 
     # Billing gate.
     try:
@@ -764,9 +712,8 @@ async def crawl_url(request: Request, req: CrawlRequest):
             f"Limit: {exc.limit}, used: {exc.current}. Please upgrade.",
         )
 
-    # Rate limit crawls by IP — crawling is expensive.
-    crawl_key = request.client.host if request.client else "unknown"
-    _apply_rate_limit(f"crawl:{crawl_key}", "FREE_USER")
+    # Crawling is expensive, so it has its own limit.
+    _apply_rate_limit(f"crawl:{identity.owner_id}", "FREE_USER")
 
     # Create a DB record to track the crawl status.
     record = await asyncio.to_thread(create_crawled_url, req.url, tenant_id)
@@ -791,7 +738,7 @@ async def crawl_url(request: Request, req: CrawlRequest):
             detail=f"Crawl failed: {exc}",
         ) from exc
 
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     org_id = tenant_id if tenant_id != DEFAULT_TENANT else None
     await asyncio.to_thread(
         log_event, None, "URL_CRAWLED", ip,
@@ -810,36 +757,24 @@ async def crawl_url(request: Request, req: CrawlRequest):
     }
 
 
-@v1_router.get(
-    "/crawled-urls",
-    dependencies=[Depends(require_role(["owner", "admin", "member", "viewer"]))],
-)
-async def list_crawled(request: Request, user_id: str = "anonymous"):
+@v1_router.get("/crawled-urls")
+async def list_crawled(
+    identity: Identity = Depends(require_role(["owner", "admin", "member", "viewer"])),
+):
     """Return all crawled URL records for the caller's tenant."""
-    api_key_info: dict | None = None
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-    tenant_id = await asyncio.to_thread(
-        _resolve_tenant_id, user_id, api_key_info,
-    )
+    tenant_id = _resolve_tenant_id(identity)
     records = await asyncio.to_thread(list_crawled_urls, tenant_id)
     return {"crawled_urls": records}
 
 
-@v1_router.delete(
-    "/crawled-urls/{crawl_id}",
-    dependencies=[Depends(require_role(["owner", "admin"]))],
-)
-async def delete_crawled(request: Request, crawl_id: str, user_id: str = "anonymous"):
+@v1_router.delete("/crawled-urls/{crawl_id}")
+async def delete_crawled(
+    request: Request,
+    crawl_id: str,
+    identity: Identity = Depends(require_role(["owner", "admin"])),
+):
     """Delete a crawled URL record and its indexed chunks from the vector store."""
-    api_key_info: dict | None = None
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-    tenant_id = await asyncio.to_thread(
-        _resolve_tenant_id, user_id, api_key_info,
-    )
+    tenant_id = _resolve_tenant_id(identity)
 
     record = await asyncio.to_thread(get_crawled_url, crawl_id)
     if not record:
@@ -862,7 +797,7 @@ async def delete_crawled(request: Request, crawl_id: str, user_id: str = "anonym
     chunks_removed = await asyncio.to_thread(_delete_chunks)
     await asyncio.to_thread(delete_crawled_url, crawl_id)
 
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     org_id = tenant_id if tenant_id != DEFAULT_TENANT else None
     await asyncio.to_thread(
         log_event, None, "URL_CRAWL_DELETED", ip,
@@ -882,41 +817,54 @@ async def delete_crawled(request: Request, crawl_id: str, user_id: str = "anonym
 # ---------------------------------------------------------------------------
 
 class CreateSessionRequest(BaseModel):
-    user_id: str = "anonymous"
-    title: str = "New chat"
+    title: str = Field(default="New chat", max_length=200)
+
+
+async def _get_own_session(session_id: str, identity: Identity) -> dict:
+    """Return the session if it belongs to the caller, otherwise raise 404.
+
+    The answer is the same for a missing session and for someone else's, so
+    the endpoint does not reveal which IDs exist.
+    """
+    session = await asyncio.to_thread(get_session, session_id)
+    if not session or session["user_id"] != identity.owner_id:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return session
 
 
 @v1_router.post("/chat/sessions")
-async def create_chat_session(req: CreateSessionRequest):
-    """Create a new chat session and return it."""
-    session = await asyncio.to_thread(create_session, req.user_id, req.title)
-    log.info("Session created | id=%s user=%s", session["id"], req.user_id)
+async def create_chat_session(
+    req: CreateSessionRequest, identity: Identity = Depends(require_user),
+):
+    """Create a new chat session for the caller and return it."""
+    session = await asyncio.to_thread(create_session, identity.owner_id, req.title)
+    log.info("Session created | id=%s user=%s", session["id"], identity.id)
     return session
 
 
 @v1_router.get("/chat/sessions")
-async def list_chat_sessions(user_id: str = "anonymous"):
-    """Return all sessions for a user, most recent first."""
-    sessions = await asyncio.to_thread(get_sessions, user_id)
+async def list_chat_sessions(identity: Identity = Depends(require_user)):
+    """Return the caller's sessions, most recent first."""
+    sessions = await asyncio.to_thread(get_sessions, identity.owner_id)
     return {"sessions": sessions}
 
 
 @v1_router.get("/chat/sessions/{session_id}")
-async def get_chat_session(session_id: str):
+async def get_chat_session(
+    session_id: str, identity: Identity = Depends(require_user),
+):
     """Return a session's metadata and all its messages."""
-    session = await asyncio.to_thread(get_session, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found.")
+    session = await _get_own_session(session_id, identity)
     messages = await asyncio.to_thread(get_messages, session_id)
     return {"session": session, "messages": messages}
 
 
 @v1_router.delete("/chat/sessions/{session_id}")
-async def delete_chat_session(session_id: str):
+async def delete_chat_session(
+    session_id: str, identity: Identity = Depends(require_user),
+):
     """Delete a session and all its messages."""
-    session = await asyncio.to_thread(get_session, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found.")
+    await _get_own_session(session_id, identity)
     await asyncio.to_thread(delete_session, session_id)
     log.info("Session deleted | id=%s", session_id)
     return {"message": "Session deleted."}
@@ -931,11 +879,14 @@ class LoginRequest(BaseModel):
     password: str
 
 
+MIN_PASSWORD_LENGTH = 8
+
+
 class RegisterRequest(BaseModel):
-    username: str
-    password: str
-    name: str
-    role: str = "member"
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=MIN_PASSWORD_LENGTH)
+    name: str = Field(min_length=1, max_length=100)
+    role: Literal["owner", "admin", "member", "viewer"] = "member"
 
 
 # Login attempts are rate-limited much more aggressively than chat:
@@ -951,10 +902,10 @@ async def login(request: Request, req: LoginRequest):
     The actual session/token management lives in NextAuth on the frontend;
     this endpoint just validates username + bcrypt hash in SQLite.
     """
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
 
     # Tight rate limit on login attempts to slow down brute-force attacks.
-    login_key = f"login:{ip or 'unknown'}"
+    login_key = f"login:{ip}"
     allowed, limit, remaining = rate_limiter.check(
         login_key, "LOGIN",
         max_requests=_LOGIN_MAX_ATTEMPTS,
@@ -997,7 +948,7 @@ async def register(request: Request, req: RegisterRequest):
     if existing:
         raise HTTPException(status_code=409, detail="Username already taken.")
     user = await asyncio.to_thread(create_user, req.username, req.password, req.name, req.role)
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     await asyncio.to_thread(
         log_event, user["id"], "USER_CREATED", ip,
         {"username": user["username"], "role": user["role"]},
@@ -1045,7 +996,7 @@ def _require_admin(request: Request) -> None:
     if not auth_header.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing admin authorization.")
     token = auth_header[7:]
-    if token != INTERNAL_ADMIN_SECRET:
+    if not secrets_match(token, INTERNAL_ADMIN_SECRET):
         raise HTTPException(status_code=401, detail="Invalid admin authorization.")
 
 
@@ -1068,7 +1019,7 @@ async def admin_delete_user(request: Request, user_id: str):
     deleted = await asyncio.to_thread(delete_user, user_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="User not found.")
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     await asyncio.to_thread(
         log_event, None, "USER_DELETED", ip,
         {"target_user_id": user_id},
@@ -1086,12 +1037,15 @@ class ChangePasswordRequest(BaseModel):
 async def admin_change_password(request: Request, user_id: str, req: ChangePasswordRequest):
     """Change a user's password (admin only, requires old password)."""
     _require_admin(request)
-    if len(req.new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
+    if len(req.new_password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters.",
+        )
     success = await asyncio.to_thread(change_password, user_id, req.old_password, req.new_password)
     if not success:
         raise HTTPException(status_code=400, detail="Incorrect current password.")
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     await asyncio.to_thread(
         log_event, user_id, "PASSWORD_CHANGED", ip, None,
     )
@@ -1117,7 +1071,7 @@ async def admin_create_api_key(request: Request, req: CreateApiKeyRequest):
     """
     _require_admin(request)
     result = await asyncio.to_thread(create_api_key, req.user_id, req.label)
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     await asyncio.to_thread(
         log_event, req.user_id, "API_KEY_CREATED", ip,
         {"label": req.label, "prefix": result["prefix"]},
@@ -1141,7 +1095,7 @@ async def admin_revoke_api_key(request: Request, key_id: str):
     revoked = await asyncio.to_thread(revoke_api_key, key_id)
     if not revoked:
         raise HTTPException(status_code=404, detail="API key not found or already revoked.")
-    ip = request.client.host if request.client else None
+    ip = _client_ip(request)
     await asyncio.to_thread(
         log_event, None, "API_KEY_REVOKED", ip,
         {"key_id": key_id},

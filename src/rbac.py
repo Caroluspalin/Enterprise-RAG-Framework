@@ -1,15 +1,19 @@
 """
 rbac.py
 
-Role-Based Access Control dependency for FastAPI endpoints.
+Who is calling, and are they allowed to do this?
 
-Provides a require_role() factory that returns a FastAPI dependency.
-The dependency resolves the caller's role from either:
-  1. An API key (X-Widget-Key header) — uses the key's stored role.
-  2. A user_id in query params or JSON body — looks up the user's role in DB.
-  3. Falls back to None (anonymous) if neither is present.
+resolve_identity() accepts three kinds of proof:
+  1. Authorization: Bearer <INTERNAL_ADMIN_SECRET> + X-User-Id
+     Our own Next.js server speaking for the user who is logged in there.
+  2. Authorization: Bearer <signed JWT>
+     An API client with a short-lived token (see jwt_auth.py).
+  3. X-Widget-Key
+     An API key, used by the embeddable widget.
 
-If the resolved role is not in the allowed list, HTTP 403 is returned.
+A user id in the query string or request body is never proof of anything:
+the caller can type any id there.  Roles are always read from the database,
+so deleting or demoting a user takes effect on the next request.
 
 Role hierarchy (most to least privileged):
   owner  — full control over the organisation
@@ -17,6 +21,12 @@ Role hierarchy (most to least privileged):
   member — chat + read documents
   viewer — read-only access
 """
+
+import asyncio
+import hmac
+import os
+from dataclasses import dataclass
+from typing import Literal
 
 from fastapi import HTTPException, Request
 
@@ -29,82 +39,70 @@ from jwt_auth import decode_access_token
 ROLE_HIERARCHY = ["owner", "admin", "member", "viewer"]
 
 
-def _extract_user_id_from_request(request: Request) -> str | None:
-    """Best-effort extraction of user_id from the request.
+@dataclass(frozen=True)
+class Identity:
+    """The verified caller of a request."""
 
-    Checks query parameters first (used by GET/DELETE endpoints), then
-    falls back to peeking at the cached JSON body if available.
-    """
-    user_id = request.query_params.get("user_id")
-    if user_id and user_id != "anonymous":
-        return user_id
+    kind: Literal["user", "api_key"]
+    id: str  # users.id or api_keys.id, depending on kind
+    role: str
+    tier: str = "FREE_USER"
+    organization_id: str | None = None
+
+    @property
+    def owner_id(self) -> str:
+        """The value stored in sessions.user_id for this caller."""
+        return self.id if self.kind == "user" else f"widget:{self.id}"
+
+
+def secrets_match(given: str, expected: str) -> bool:
+    """Compare secrets in constant time.  An empty expected value never matches."""
+    return bool(expected) and hmac.compare_digest(given.encode(), expected.encode())
+
+
+def _identity_for_user(user_id: str) -> Identity | None:
+    user = get_user_by_id(user_id)
+    if not user:
+        return None
+    return Identity(
+        kind="user",
+        id=user["id"],
+        role=user["role"],
+        tier=user["tier"],
+        organization_id=user["organization_id"],
+    )
+
+
+def _identity_for_key(raw_key: str) -> Identity | None:
+    key = verify_api_key(raw_key)
+    if key:
+        return Identity(
+            kind="api_key",
+            id=key["id"],
+            role=key["role"],
+            organization_id=key["organization_id"],
+        )
+    # Deployments that still use the single key from the environment.
+    if secrets_match(raw_key, os.getenv("WIDGET_API_KEY", "")):
+        return Identity(kind="api_key", id="legacy", role="member")
     return None
 
 
-async def resolve_role(request: Request) -> str | None:
-    """Determine the RBAC role for the current request.
-
-    Resolution order:
-      0. JWT Bearer token (Authorization: Bearer <signed-jwt>).
-      1. API key's role (from X-Widget-Key header).
-      2. Authenticated user's role (from user_id query param or JSON body).
-      3. None for anonymous requests.
-    """
-    import asyncio
-
-    # 0. Try JWT Bearer token — browser / API clients using short-lived tokens.
-    #    We try JWT before API keys because JWT carries an explicit role claim
-    #    and does not require a DB lookup.  If decoding fails (invalid, expired,
-    #    or the Bearer value is actually the INTERNAL_ADMIN_SECRET string),
-    #    we fall through to the next resolution step.
+async def resolve_identity(request: Request) -> Identity | None:
+    """Return the verified caller, or None if the request proves nothing."""
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:]
+        if secrets_match(token, os.getenv("INTERNAL_ADMIN_SECRET", "")):
+            user_id = request.headers.get("X-User-Id", "")
+            return await asyncio.to_thread(_identity_for_user, user_id) if user_id else None
         payload = decode_access_token(token)
         if payload is not None:
-            return payload.get("role")
+            return await asyncio.to_thread(_identity_for_user, payload["sub"])
 
-    # 1. Try API key first — widget/external integrations.
-    client_key = request.headers.get("X-Widget-Key", "")
-    if client_key:
-        api_key_info = await asyncio.to_thread(verify_api_key, client_key)
-        if api_key_info:
-            return api_key_info.get("role", "member")
-
-    # 2. Try user_id from query params.
-    user_id = _extract_user_id_from_request(request)
-    if user_id:
-        user = await asyncio.to_thread(get_user_by_id, user_id)
-        if user:
-            return user["role"]
-
-    # 3. Try user_id from JSON body (for POST endpoints like /api/chat).
-    # request.body() is idempotent in Starlette — the bytes are cached
-    # internally, so FastAPI's Pydantic parsing still works afterwards.
-    try:
-        body_bytes = await request.body()
-        if body_bytes:
-            import json
-            body = json.loads(body_bytes)
-            body_user_id = body.get("user_id")
-            if body_user_id and body_user_id != "anonymous":
-                user = await asyncio.to_thread(get_user_by_id, body_user_id)
-                if user:
-                    return user["role"]
-    except Exception:
-        # Not JSON (e.g. multipart form) — fall through.
-        pass
-
-    # 4. Try user_id from form data (for multipart endpoints like /api/upload).
-    try:
-        form = await request.form()
-        form_user_id = form.get("user_id")
-        if form_user_id and form_user_id != "anonymous":
-            user = await asyncio.to_thread(get_user_by_id, str(form_user_id))
-            if user:
-                return user["role"]
-    except Exception:
-        pass
+    raw_key = request.headers.get("X-Widget-Key", "")
+    if raw_key:
+        return await asyncio.to_thread(_identity_for_key, raw_key)
 
     return None
 
@@ -113,22 +111,30 @@ def require_role(allowed_roles: list[str]):
     """Factory that returns a FastAPI dependency enforcing RBAC.
 
     Usage:
-        @app.post("/api/upload", dependencies=[Depends(require_role(["owner", "admin"]))])
+        async def upload(identity: Identity = Depends(require_role(["owner", "admin"]))):
 
-    If the caller's role is not in allowed_roles, raises HTTP 403.
-    Anonymous requests (no identifiable user or API key) are also rejected
-    with 403 unless the endpoint explicitly allows unauthenticated access
-    by other means.
+    Raises HTTP 403 for anonymous callers and for roles not in the list.
     """
-    async def _check_role(request: Request):
-        role = await resolve_role(request)
-        if role is None or role not in allowed_roles:
+    async def _check_role(request: Request) -> Identity:
+        identity = await resolve_identity(request)
+        if identity is None or identity.role not in allowed_roles:
+            role = identity.role if identity else None
             raise HTTPException(
                 status_code=403,
                 detail=f"Forbidden: requires one of {allowed_roles}, got '{role}'.",
             )
-        # Stash the resolved role on request.state so endpoints can use it
-        # without re-resolving.
-        request.state.rbac_role = role
+        return identity
 
     return _check_role
+
+
+async def require_user(request: Request) -> Identity:
+    """Dependency for data that belongs to one person, such as chat history.
+
+    API keys are refused: a widget key is visible in the page source, so
+    everyone who visits the page has the same one.
+    """
+    identity = await resolve_identity(request)
+    if identity is None or identity.kind != "user":
+        raise HTTPException(status_code=403, detail="Forbidden: login required.")
+    return identity

@@ -57,11 +57,8 @@ def jwt_chat_client(monkeypatch):
 
         import api as api_module
         monkeypatch.setattr(api_module, "INTERNAL_ADMIN_SECRET", TEST_ADMIN_SECRET)
-        monkeypatch.setattr(api_module, "WIDGET_API_KEY_LEGACY", "")
-        monkeypatch.setattr(api_module, "CHAT_RATE_LIMIT", "9999/minute")
 
         from fastapi.testclient import TestClient
-        api_module.limiter.reset()
         from limiter import rate_limiter
         rate_limiter.reset()
         yield TestClient(api_module.app)
@@ -127,10 +124,11 @@ class TestDecodeAccessToken:
         """Changing one character in the signature should fail verification."""
         from jwt_auth import decode_access_token, make_access_token
         token = make_access_token("user-t", "admin")
-        # Flip the last character of the signature segment.
+        # Change the first character: part of the last one is base64 padding,
+        # so changing that does not always change the signature.
         parts = token.split(".")
         sig = parts[2]
-        tampered_sig = sig[:-1] + ("A" if sig[-1] != "A" else "B")
+        tampered_sig = ("A" if sig[0] != "A" else "B") + sig[1:]
         tampered = ".".join(parts[:2] + [tampered_sig])
         assert decode_access_token(tampered) is None
 
@@ -170,13 +168,19 @@ class TestSigningKey:
         assert "JWT_SECRET is not set" in caplog.text
 
 
+def _user_id(role: str) -> str:
+    """Create a user with this role and return the id."""
+    import db
+    return db.create_user(f"jwt-{role}", "pass", role.title(), role=role)["id"]
+
+
 # ===========================================================================
 # Integration tests — JWT Bearer auth through RBAC-protected endpoints
 # ===========================================================================
 
 class TestJWTBearerRBAC:
     def test_member_jwt_can_chat(self, jwt_chat_client, make_jwt):
-        token = make_jwt("u-member", "member")
+        token = make_jwt(_user_id("member"), "member")
         resp = jwt_chat_client.post(
             "/api/v1/chat",
             json={"question": "Hello?"},
@@ -185,7 +189,7 @@ class TestJWTBearerRBAC:
         assert resp.status_code == 200
 
     def test_owner_jwt_can_chat(self, jwt_chat_client, make_jwt):
-        token = make_jwt("u-owner", "owner")
+        token = make_jwt(_user_id("owner"), "owner")
         resp = jwt_chat_client.post(
             "/api/v1/chat",
             json={"question": "Hello?"},
@@ -195,7 +199,7 @@ class TestJWTBearerRBAC:
 
     def test_viewer_jwt_cannot_chat(self, jwt_chat_client, make_jwt):
         """Viewer role is not in the allowed list for /api/v1/chat."""
-        token = make_jwt("u-viewer", "viewer")
+        token = make_jwt(_user_id("viewer"), "viewer")
         resp = jwt_chat_client.post(
             "/api/v1/chat",
             json={"question": "Can I?"},
@@ -212,7 +216,7 @@ class TestJWTBearerRBAC:
         assert resp.status_code == 403
 
     def test_expired_jwt_rejected(self, jwt_chat_client, make_jwt):
-        token = make_jwt("u-expired", "member", exp_seconds=-1)
+        token = make_jwt(_user_id("member"), "member", exp_seconds=-1)
         resp = jwt_chat_client.post(
             "/api/v1/chat",
             json={"question": "Hi"},
@@ -221,7 +225,7 @@ class TestJWTBearerRBAC:
         assert resp.status_code == 403
 
     def test_admin_jwt_can_list_documents(self, client, make_jwt):
-        token = make_jwt("u-admin", "admin")
+        token = make_jwt(_user_id("admin"), "admin")
         resp = client.get(
             "/api/v1/documents",
             headers={"Authorization": f"Bearer {token}"},
@@ -230,7 +234,7 @@ class TestJWTBearerRBAC:
 
     def test_viewer_jwt_can_list_documents(self, client, make_jwt):
         """Viewer role IS allowed to list documents."""
-        token = make_jwt("u-viewer", "viewer")
+        token = make_jwt(_user_id("viewer"), "viewer")
         resp = client.get(
             "/api/v1/documents",
             headers={"Authorization": f"Bearer {token}"},
@@ -239,7 +243,7 @@ class TestJWTBearerRBAC:
 
     def test_viewer_jwt_cannot_delete_document(self, client, make_jwt):
         """Viewer cannot delete — RBAC returns 403 before reaching the store."""
-        token = make_jwt("u-viewer", "viewer")
+        token = make_jwt(_user_id("viewer"), "viewer")
         resp = client.delete(
             "/api/v1/documents/test.pdf",
             headers={"Authorization": f"Bearer {token}"},
@@ -248,7 +252,7 @@ class TestJWTBearerRBAC:
 
     def test_admin_jwt_can_delete_document(self, client, make_jwt):
         """Admin JWT gets past RBAC; 404 means the file just doesn't exist."""
-        token = make_jwt("u-admin", "admin")
+        token = make_jwt(_user_id("admin"), "admin")
         resp = client.delete(
             "/api/v1/documents/nonexistent.pdf",
             headers={"Authorization": f"Bearer {token}"},

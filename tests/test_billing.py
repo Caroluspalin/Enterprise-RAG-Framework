@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 import db
+from tests.helpers import auth
 from billing import PLAN_LIMITS, UsageLimitExceeded, check_and_track_usage
 
 
@@ -227,8 +228,7 @@ class TestBillingGateChat:
 
         resp = chat_client.post("/api/v1/chat", json={
             "question": "test question",
-            "user_id": admin["id"],
-        })
+        }, headers=auth(admin))
         assert resp.status_code == 402
         assert "limit" in resp.json()["detail"].lower()
 
@@ -244,8 +244,7 @@ class TestBillingGateChat:
 
         resp = chat_client.post("/api/v1/chat", json={
             "question": "test question",
-            "user_id": admin["id"],
-        })
+        }, headers=auth(admin))
         assert resp.status_code == 200
 
     def test_chat_402_includes_plan_name(self, chat_client):
@@ -260,8 +259,7 @@ class TestBillingGateChat:
 
         resp = chat_client.post("/api/v1/chat", json={
             "question": "test",
-            "user_id": admin["id"],
-        })
+        }, headers=auth(admin))
         assert resp.status_code == 402
         assert "pro" in resp.json()["detail"].lower()
 
@@ -277,8 +275,7 @@ class TestBillingGateChat:
 
         resp = chat_client.post("/api/v1/chat", json={
             "question": "enterprise question",
-            "user_id": admin["id"],
-        })
+        }, headers=auth(admin))
         assert resp.status_code == 200
 
 
@@ -294,13 +291,11 @@ class TestBillingGateUpload:
         org = _create_org_with_plan("free", "Upload Org")
         _exhaust_quota(org["id"], 100)
 
-        # Patch _resolve_tenant_id to return our exhausted org, bypassing
-        # the form-data extraction complexity in multipart uploads.
         with patch("api._resolve_tenant_id", return_value=org["id"]):
             admin = db.get_user_by_username("admin")
             resp = client.post(
                 "/api/v1/upload",
-                data={"user_id": admin["id"]},
+                headers=auth(admin),
                 files={"file": ("test.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         assert resp.status_code == 402
@@ -316,7 +311,7 @@ class TestBillingGateUpload:
             admin = db.get_user_by_username("admin")
             resp = client.post(
                 "/api/v1/upload",
-                data={"user_id": admin["id"]},
+                headers=auth(admin),
                 files={"file": ("test.pdf", b"%PDF-1.4 fake", "application/pdf")},
             )
         # Not 402 means billing gate passed.

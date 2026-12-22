@@ -171,14 +171,9 @@ def chat_client(monkeypatch):
 
         import api as api_module
         monkeypatch.setattr(api_module, "INTERNAL_ADMIN_SECRET", TEST_ADMIN_SECRET)
-        # Disable widget key requirement for chat tests.
-        monkeypatch.setattr(api_module, "WIDGET_API_KEY_LEGACY", "")
-        # Disable rate limiting so tests don't hit the 5/minute wall.
-        monkeypatch.setattr(api_module, "CHAT_RATE_LIMIT", "9999/minute")
 
         from fastapi.testclient import TestClient
-        # Reset both the slowapi and tier-based limiter state between fixtures.
-        api_module.limiter.reset()
+        # Start each test with an empty rate limit window.
         from limiter import rate_limiter
         rate_limiter.reset()
         yield TestClient(api_module.app)
