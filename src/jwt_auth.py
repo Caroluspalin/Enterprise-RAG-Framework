@@ -12,8 +12,9 @@ short-lived signed tokens instead of long-lived API keys:
 
 Tokens expire after JWT_EXPIRY_SECONDS (default 3600 = 1 hour).
 The signing key is JWT_SECRET from the environment.  In production this
-MUST be a cryptographically random string (min 32 bytes).  The default
-value is only safe for local development.
+MUST be a cryptographically random string (min 32 bytes).  If it is not set,
+a random key is generated for the running process, so tokens stop working
+when the server restarts.
 
 Algorithm: HS256 (HMAC-SHA256) — symmetric, fast, suitable for single-
 service tokens.  Switch to RS256 if tokens need to be verified by
@@ -21,11 +22,24 @@ multiple independent services.
 """
 
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import jwt
 
-JWT_SECRET: str = os.getenv("JWT_SECRET", "dev-jwt-secret-change-in-production")
+from logger import get_logger
+
+log = get_logger("jwt_auth")
+
+# No fallback value here: a key written in the source would let anyone sign
+# a token with any role.
+JWT_SECRET: str = os.getenv("JWT_SECRET", "")
+if not JWT_SECRET:
+    JWT_SECRET = secrets.token_urlsafe(32)
+    log.warning(
+        "JWT_SECRET is not set; using a random key for this process. Tokens "
+        "stop working at restart. Set a fixed JWT_SECRET in production."
+    )
 JWT_ALGORITHM: str = "HS256"
 JWT_EXPIRY_SECONDS: int = int(os.getenv("JWT_EXPIRY_SECONDS", "3600"))
 

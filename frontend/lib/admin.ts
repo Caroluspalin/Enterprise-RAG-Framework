@@ -7,12 +7,12 @@
  * Actions).  They inject the INTERNAL_ADMIN_SECRET into every request to the
  * FastAPI backend.  The secret is NEVER exposed to the browser.
  *
- * The browser calls Next.js API routes (/api/v1/admin/*), which call these
+ * The browser calls Next.js API routes (/api/admin/*), which call these
  * functions, which call FastAPI (/api/v1/admin/*).  Two hops, but the secret
  * stays server-side.
  */
 
-import type { User, ApiKey, ApiKeyWithSecret } from "@/types";
+import type { User, ApiKey, ApiKeyWithSecret, AnalyticsData } from "@/types";
 
 const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:8000";
 const ADMIN_SECRET = process.env.INTERNAL_ADMIN_SECRET ?? "";
@@ -52,14 +52,11 @@ export async function createUser(
   name: string,
   role: string = "user",
 ): Promise<User> {
-  // User creation goes through the existing /api/auth/register endpoint,
-  // but we protect it with the admin secret header too.  FastAPI's register
-  // endpoint does not require admin auth (it was designed for self-signup),
-  // so we call it directly.  The admin UI is the only place that exposes
-  // this — the route is not in Next.js rewrites for the browser.
+  // There is no self-signup: FastAPI requires the admin secret for register,
+  // because the request body chooses the new account's role.
   const res = await fetch(`${BACKEND_URL}/api/v1/auth/register`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: adminHeaders(),
     body: JSON.stringify({ username, password, name, role }),
   });
   return unwrap<User>(res);
@@ -123,4 +120,15 @@ export async function revokeApiKey(keyId: string): Promise<void> {
     headers: adminHeaders(),
   });
   await unwrap<{ message: string }>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Analytics
+// ---------------------------------------------------------------------------
+
+export async function getAnalytics(days: number): Promise<AnalyticsData> {
+  const res = await fetch(`${BACKEND_URL}/api/v1/analytics?days=${days}`, {
+    headers: adminHeaders(),
+  });
+  return unwrap<AnalyticsData>(res);
 }

@@ -21,6 +21,8 @@ Role hierarchy (most to least privileged):
 from fastapi import HTTPException, Request
 
 from db import get_user_by_id, verify_api_key
+# Imported at module level so a missing JWT_SECRET is reported at startup.
+from jwt_auth import decode_access_token
 
 
 # Ordered from most to least privileged for reference.
@@ -58,7 +60,6 @@ async def resolve_role(request: Request) -> str | None:
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:]
-        from jwt_auth import decode_access_token
         payload = decode_access_token(token)
         if payload is not None:
             return payload.get("role")

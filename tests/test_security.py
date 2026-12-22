@@ -67,15 +67,15 @@ class TestLoginRateLimit:
         assert resp.status_code == 429
         assert "Too many login attempts" in resp.json()["detail"]
 
-    def test_successful_login_also_counts(self, client):
+    def test_successful_login_also_counts(self, client, admin_password):
         """Successful logins consume the rate limit too, preventing enumeration."""
         rate_limiter.reset()
         for _ in range(5):
             client.post("/api/v1/auth/login", json={
-                "username": "admin", "password": "admin123",
+                "username": "admin", "password": admin_password,
             })
         resp = client.post("/api/v1/auth/login", json={
-            "username": "admin", "password": "admin123",
+            "username": "admin", "password": admin_password,
         })
         assert resp.status_code == 429
 
@@ -85,7 +85,9 @@ class TestLoginRateLimit:
 # ---------------------------------------------------------------------------
 
 class TestGlobalExceptionHandler:
-    def test_unhandled_error_returns_generic_500(self, client, monkeypatch):
+    def test_unhandled_error_returns_generic_500(
+        self, client, monkeypatch, admin_headers,
+    ):
         """An unhandled exception should return a safe generic message,
         not a traceback or internal details."""
         import api as api_module
@@ -97,7 +99,7 @@ class TestGlobalExceptionHandler:
 
         monkeypatch.setattr(api_module, "get_analytics", _boom)
 
-        resp = client.get("/api/v1/analytics")
+        resp = client.get("/api/v1/analytics", headers=admin_headers)
         assert resp.status_code == 500
         body = resp.json()
         assert body["detail"] == "Internal server error."

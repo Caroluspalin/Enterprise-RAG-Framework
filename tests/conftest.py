@@ -20,6 +20,8 @@ import pytest
 # Set test environment variables BEFORE any src imports, because db.py
 # runs init_db() and _seed_default_admin() at import time.
 TEST_ADMIN_SECRET = "test-secret-for-ci"
+# Dummy password for the admin that is seeded into each temporary database.
+TEST_ADMIN_PASSWORD = "test-admin-password"
 
 
 @pytest.fixture(autouse=True)
@@ -28,10 +30,12 @@ def _isolated_db(tmp_path, monkeypatch):
 
     Monkeypatches DB_PATH in the db module and re-runs schema creation
     so each test starts with a clean state including the organizations
-    table, users (with organization_id), and the default admin seed.
+    table, users (with organization_id), and the seeded admin.
     """
     db_file = tmp_path / "test.db"
     monkeypatch.setenv("CHAT_DB_PATH", str(db_file))
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", TEST_ADMIN_PASSWORD)
 
     import db as db_module
     monkeypatch.setattr(db_module, "DB_PATH", db_file)
@@ -81,8 +85,14 @@ def admin_headers():
 
 
 @pytest.fixture()
+def admin_password():
+    """Return the password of the seeded admin user."""
+    return TEST_ADMIN_PASSWORD
+
+
+@pytest.fixture()
 def admin_user():
-    """Return the default seeded admin user (role='admin')."""
+    """Return the seeded admin user (role='admin')."""
     import db
     user = db.get_user_by_username("admin")
     assert user is not None

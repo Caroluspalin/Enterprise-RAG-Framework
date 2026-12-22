@@ -17,8 +17,8 @@ Endpoints (v1):
   GET    /api/v1/chat/sessions/{id}        — get messages for a session
   DELETE /api/v1/chat/sessions/{id}        — delete a session
   POST   /api/v1/auth/login                — verify credentials
-  POST   /api/v1/auth/register             — create account
-  GET    /api/v1/analytics                 — aggregated chat stats
+  POST   /api/v1/auth/register             — create account (admin)
+  GET    /api/v1/analytics                 — aggregated chat stats (admin)
   GET    /api/v1/admin/users               — list users (admin)
   DELETE /api/v1/admin/users/{id}          — delete user (admin)
   POST   /api/v1/admin/users/{id}/change-password
@@ -138,7 +138,7 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """Initialise the database (tables + default admin seed) at startup."""
+    """Initialise the database (tables + first admin seed) at startup."""
     init_db()
     yield
 
@@ -988,7 +988,11 @@ async def login(request: Request, req: LoginRequest):
 
 @v1_router.post("/auth/register")
 async def register(request: Request, req: RegisterRequest):
-    """Create a new user account with a bcrypt-hashed password."""
+    """Create a new user account with a bcrypt-hashed password (admin only).
+
+    Admin only because the caller chooses the role of the new account.
+    """
+    _require_admin(request)
     existing = await asyncio.to_thread(get_user_by_username, req.username)
     if existing:
         raise HTTPException(status_code=409, detail="Username already taken.")
@@ -1008,8 +1012,12 @@ async def register(request: Request, req: RegisterRequest):
 # ---------------------------------------------------------------------------
 
 @v1_router.get("/analytics")
-async def analytics(days: int = 30):
-    """Return aggregated chat analytics for the admin dashboard."""
+async def analytics(request: Request, days: int = 30):
+    """Return aggregated chat analytics for the admin dashboard (admin only).
+
+    The response includes users' recent questions, so it is not public.
+    """
+    _require_admin(request)
     data = await asyncio.to_thread(get_analytics, days)
     return data
 

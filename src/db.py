@@ -28,6 +28,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from logger import get_logger  # after load_dotenv: logger reads LOG_DIR at import
+
+log = get_logger("db")
+
 DB_PATH = Path(os.getenv("CHAT_DB_PATH", "./chat_history.db"))
 
 # ---------------------------------------------------------------------------
@@ -259,7 +263,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
 
 def init_db() -> None:
     """Create tables and indexes if they don't already exist, then seed the
-    default admin user so the app is usable on first run."""
+    first admin user if one is configured in the environment."""
     with _connect() as conn:
         # Migrate missing columns on existing tables BEFORE running executescript().
         # executescript() issues an implicit COMMIT first (which persists the
@@ -693,16 +697,31 @@ def verify_api_key(raw_key: str) -> dict | None:
     return dict(row) if row else None
 
 
-def _seed_default_admin() -> None:
-    """Create a default admin user if no users exist yet.
+MIN_ADMIN_PASSWORD_LENGTH = 12
 
-    This ensures there is always at least one account to log in with after
-    a fresh deployment.  The password should be changed immediately.
+
+def _seed_default_admin() -> None:
+    """Create the first admin from the environment if no users exist yet.
+
+    Reads ADMIN_USERNAME (default "admin") and ADMIN_PASSWORD.  There is no
+    built-in password: anyone can read this source, so a default would let
+    them log in to every deployment that kept it.
     """
     with _connect() as conn:
         count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    if count == 0:
-        create_user("admin", "admin123", "Admin", "admin")
+    if count > 0:
+        return
+
+    username = os.getenv("ADMIN_USERNAME") or "admin"
+    password = os.getenv("ADMIN_PASSWORD", "")
+    if len(password) < MIN_ADMIN_PASSWORD_LENGTH:
+        log.warning(
+            "No users exist and no admin was created. Set ADMIN_PASSWORD "
+            "(at least %d characters) in .env and restart the server.",
+            MIN_ADMIN_PASSWORD_LENGTH,
+        )
+        return
+    create_user(username, password, "Admin", "admin")
 
 
 # ---------------------------------------------------------------------------

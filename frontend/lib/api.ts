@@ -177,11 +177,9 @@ export async function deleteSession(sessionId: string): Promise<void> {
 // Analytics
 // ---------------------------------------------------------------------------
 
-export async function fetchAnalytics(days: number = 30, userId?: string): Promise<AnalyticsData> {
-  const url = userId
-    ? `/api/v1/analytics?days=${days}&user_id=${encodeURIComponent(userId)}`
-    : `/api/v1/analytics?days=${days}`;
-  const res = await fetch(url);
+export async function fetchAnalytics(days: number = 30): Promise<AnalyticsData> {
+  // Goes through the Next.js server route, which checks the session role.
+  const res = await fetch(`/api/admin/analytics?days=${days}`);
   if (!res.ok) throw new Error("Failed to fetch analytics");
   return res.json();
 }

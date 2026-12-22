@@ -127,14 +127,14 @@ export default function AdminPanel() {
     setAnalyticsLoading(true);
     setAnalyticsError(null);
     try {
-      const data = await fetchAnalytics(30, userId);
+      const data = await fetchAnalytics(30);
       setAnalytics(data);
     } catch {
       setAnalyticsError("Failed to load analytics. Is the backend running?");
     } finally {
       setAnalyticsLoading(false);
     }
-  }, [userId]);
+  }, []);
 
   useEffect(() => {
     if (tab === "analytics") loadAnalytics();

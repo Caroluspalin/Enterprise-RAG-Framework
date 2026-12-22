@@ -4,6 +4,8 @@ Each test runs against a fresh temporary database (via the autouse
 _isolated_db fixture in conftest.py).
 """
 
+import pytest
+
 import db
 
 
@@ -54,15 +56,52 @@ class TestOrganizations:
 
 
 # ---------------------------------------------------------------------------
+# First admin seed
+# ---------------------------------------------------------------------------
+
+class TestAdminSeed:
+    @pytest.fixture()
+    def empty_db(self, tmp_path, monkeypatch):
+        """Point db at a new file and clear the admin variables."""
+        monkeypatch.setattr(db, "DB_PATH", tmp_path / "empty.db")
+        monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+        monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+
+    def test_no_user_without_password(self, empty_db, caplog):
+        db.init_db()
+        assert db.list_users() == []
+        assert "Set ADMIN_PASSWORD" in caplog.text
+
+    def test_short_password_refused(self, empty_db, monkeypatch, caplog):
+        monkeypatch.setenv("ADMIN_PASSWORD", "elevenchars")
+        db.init_db()
+        assert db.list_users() == []
+        assert "Set ADMIN_PASSWORD" in caplog.text
+        assert "elevenchars" not in caplog.text
+
+    def test_custom_username(self, empty_db, monkeypatch):
+        monkeypatch.setenv("ADMIN_USERNAME", "boss")
+        monkeypatch.setenv("ADMIN_PASSWORD", "twelve-chars")
+        db.init_db()
+        assert db.verify_user("boss", "twelve-chars")["role"] == "admin"
+
+    def test_existing_users_are_left_alone(self, monkeypatch):
+        monkeypatch.setenv("ADMIN_USERNAME", "boss")
+        db.init_db()
+        assert [u["username"] for u in db.list_users()] == ["admin"]
+
+
+# ---------------------------------------------------------------------------
 # Users
 # ---------------------------------------------------------------------------
 
 class TestUsers:
-    def test_default_admin_is_seeded(self):
+    def test_admin_is_seeded_from_env(self, admin_password):
         users = db.list_users()
         assert len(users) == 1
         assert users[0]["username"] == "admin"
         assert users[0]["role"] == "admin"
+        assert db.verify_user("admin", admin_password) is not None
 
     def test_create_user(self):
         user = db.create_user("alice", "password123", "Alice", "member")

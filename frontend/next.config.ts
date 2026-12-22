@@ -24,8 +24,6 @@ const nextConfig: NextConfig = {
       { source: "/api/v1/documents/:filename",       destination: `${backend}/api/v1/documents/:filename` },
       { source: "/api/v1/health",                    destination: `${backend}/api/v1/health` },
       { source: "/api/v1/auth/login",                destination: `${backend}/api/v1/auth/login` },
-      { source: "/api/v1/auth/register",             destination: `${backend}/api/v1/auth/register` },
-      { source: "/api/v1/analytics",                 destination: `${backend}/api/v1/analytics` },
     ];
   },
 };

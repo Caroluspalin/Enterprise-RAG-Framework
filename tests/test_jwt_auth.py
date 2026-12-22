@@ -145,6 +145,31 @@ class TestDecodeAccessToken:
         assert decode_access_token(token) is None
 
 
+class TestSigningKey:
+    def test_token_signed_with_old_public_default_is_rejected(self):
+        """This value used to be the fallback key in the source code."""
+        import jwt as _jwt
+        from jwt_auth import JWT_ALGORITHM, decode_access_token
+
+        token = _jwt.encode(
+            {"sub": "intruder", "role": "admin"},
+            "dev-jwt-secret-change-in-production",
+            algorithm=JWT_ALGORITHM,
+        )
+        assert decode_access_token(token) is None
+
+    def test_missing_secret_gives_random_key(self, monkeypatch, caplog):
+        import importlib
+        import jwt_auth
+
+        monkeypatch.delenv("JWT_SECRET", raising=False)
+        first = importlib.reload(jwt_auth).JWT_SECRET
+        second = importlib.reload(jwt_auth).JWT_SECRET
+        assert first != second
+        assert len(first) >= 32
+        assert "JWT_SECRET is not set" in caplog.text
+
+
 # ===========================================================================
 # Integration tests — JWT Bearer auth through RBAC-protected endpoints
 # ===========================================================================

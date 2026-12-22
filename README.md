@@ -101,7 +101,7 @@ python src/ingest.py
 
 Two terminals — one for the API, one for the frontend.
 
-The database (SQLite tables + default admin user) is created automatically when FastAPI starts via its lifespan event — no manual setup needed.
+The SQLite tables are created automatically when FastAPI starts. To get your first account, set `ADMIN_PASSWORD` in `.env` before that (see below).
 
 ```bash
 # Terminal 1 — FastAPI backend
@@ -111,7 +111,7 @@ uvicorn api:app --reload --port 8000
 # Terminal 2 — Next.js frontend
 cd frontend
 npm install
-cp .env.local.example .env.local   # add AUTH_SECRET (see below)
+# create .env.local first (see below)
 npm run dev
 ```
 
@@ -123,17 +123,25 @@ Create `frontend/.env.local`:
 
 ```ini
 AUTH_SECRET=<random-string-min-32-chars>   # generate with: openssl rand -base64 32
+INTERNAL_ADMIN_SECRET=<same value as in the backend .env>
+BACKEND_URL=http://localhost:8000          # optional, this is the default
 NEXT_PUBLIC_API_URL=http://localhost:8000  # optional, this is the default
 ```
 
-### Demo credentials
+### Creating the first admin
 
-| Username | Password | Role |
-|---|---|---|
-| `user` | `user123` | Chat only |
-| `admin` | `admin123` | Chat + Admin Panel |
+There are no built-in accounts or passwords. Set these in the backend `.env` before the first start:
 
-> Replace these with a real database lookup before going to production.
+```ini
+ADMIN_USERNAME=admin        # optional, "admin" is the default
+ADMIN_PASSWORD=             # at least 12 characters
+INTERNAL_ADMIN_SECRET=      # python -c "import secrets; print(secrets.token_urlsafe(32))"
+JWT_SECRET=                 # same command, a different value
+```
+
+The admin is created only when the database has no users. Without `ADMIN_PASSWORD`, or with one shorter than 12 characters, no user is created and the server logs a warning. Changing the variable later does not change an existing password.
+
+Further accounts are created in the admin panel. There is no self-signup: `POST /api/v1/auth/register` and `GET /api/v1/analytics` require the `INTERNAL_ADMIN_SECRET` header.
 
 ---
 
@@ -312,6 +320,10 @@ All backend settings live in `.env`:
 | `TOP_K` | `5` | Chunks retrieved per query |
 | `LOG_LEVEL` | `INFO` | Logging verbosity: `DEBUG`, `INFO`, `WARNING` |
 | `CHAT_DB_PATH` | `./chat_history.db` | SQLite database for chat history |
+| `ADMIN_USERNAME` | `admin` | Username of the first admin |
+| `ADMIN_PASSWORD` | — | Password of the first admin, at least 12 characters; no user is created without it |
+| `INTERNAL_ADMIN_SECRET` | — | Shared secret between Next.js and FastAPI, required for admin endpoints |
+| `JWT_SECRET` | random per process | Signs JWT access tokens; set a fixed value in production |
 | `WIDGET_ALLOWED_ORIGINS` | `*` | Origins allowed to embed `/widget` (space-separated) |
 
 Frontend settings live in `frontend/.env.local`:
@@ -319,6 +331,8 @@ Frontend settings live in `frontend/.env.local`:
 | Variable | Description |
 |---|---|
 | `AUTH_SECRET` | Auth.js session encryption key (min 32 chars) |
+| `INTERNAL_ADMIN_SECRET` | Same value as in the backend, used only server-side |
+| `BACKEND_URL` | FastAPI URL used by Next.js server code (default: `http://localhost:8000`) |
 | `NEXT_PUBLIC_API_URL` | FastAPI backend URL (default: `http://localhost:8000`) |
 
 ---

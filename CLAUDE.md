@@ -94,7 +94,7 @@ Next.js (Vercel)
   │ — Injects Authorization: Bearer <INTERNAL_ADMIN_SECRET>
   ▼
 FastAPI (Render)
-  │ — Validates INTERNAL_ADMIN_SECRET on /api/admin/* routes
+  │ — Validates INTERNAL_ADMIN_SECRET on admin, register and analytics routes
   │ — Validates X-Widget-Key (DB hash lookup) on /api/chat
   │ — Rate limiting (slowapi, per IP)
   │ — CORS restricted to ALLOWED_ORIGINS
